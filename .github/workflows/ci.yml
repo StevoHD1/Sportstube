@@ -81,6 +81,7 @@ jobs:
                 '"| \($clip) | \($out) | \(.streams) | \(.total_fps|floor) | \(.slowest_stream_fps|floor) | \(.estimated_real_time_streams*10|floor/10) |"' bench.json
             done
           } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build universal core library
         run: scripts/build-rust-apple.sh
       - name: C API smoke test (native)
         run: |
