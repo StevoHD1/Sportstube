@@ -235,10 +235,29 @@ Answers given 2026-12-07:
   fill-only outputs**. The card's connector mapping is part of each
   machine's output setup. Whether the 8K Pro's keyer supports external
   fill + key at 2160p must be confirmed on the hardware early in phase 1.
-- **PCIe:** the 8K Pro is a PCIe card. Only a Mac Pro has slots; any other
-  Mac needs a **Thunderbolt PCIe expansion chassis**, which limits
-  bandwidth. Several 2160p BGRA streams per card should be tested on the
-  real chassis.
+- **Mac mini + Thunderbolt PCIe enclosure** on every machine (decided
+  2026-12-07). The 8K Pro is a PCIe 3.0 x8 card; in an enclosure it runs
+  over Thunderbolt's PCIe link, and that link, not the card, sets how
+  much 2160p a machine can output. Estimated per output at 59.94/60
+  (half at 25/29.97):
+
+  | Output | Frame format | Bandwidth |
+  |---|---|---|
+  | 2160p fill + key pair | BGRA (one stream; the card makes fill and key) | ~16 Gbit/s |
+  | 2160p fill only | 10-bit YUV 4:2:2 | ~10.6 Gbit/s |
+  | 1080p fill + key pair | BGRA | ~4 Gbit/s |
+  | 1080p fill only | 10-bit YUV 4:2:2 | ~2.7 Gbit/s |
+
+  A Thunderbolt 3/4 enclosure carries roughly 22–25 Gbit/s of PCIe data,
+  so at **2160p59.94 expect one keyed pair, or two fill-only outputs, per
+  machine**. All four connectors are fine at 1080p and 720p. A
+  Thunderbolt 5 enclosure on a Mac mini with Thunderbolt 5 (M4 Pro) about
+  doubles that. Output setup should warn when a configuration exceeds the
+  link, and the real numbers are measured on the tester's enclosure in
+  milestone 1.3.
+- **ProRes decode** load on a Mac mini is measured by the milestone 1.2
+  benchmark; it, with the link above, sets the per-machine limits that
+  preflight enforces.
 - **Audio** is decoded from each clip, converted to 48 kHz and embedded
   in the SDI output through DeckLink's scheduled audio, on the same clock
   as the video. Channel count per output: 2 by default, up to 16.
@@ -248,14 +267,15 @@ Answers given 2026-12-07:
   the same files (path, size, hash), not copying them. Copying can be
   added later.
 
+- **DeckLink SDK:** the SDK download is free, and its API headers and
+  dispatch source carry Blackmagic's permissive licence, which allows
+  copying and distributing them with the notice kept. They are committed
+  under `third_party/decklink-sdk/` (only the macOS `include` files, with
+  the SDK version noted), so CI builds DeckLink support into every
+  `.dmg`. The DeckLink framework itself is loaded at run time from the
+  Desktop Video drivers installed on the Mac.
+
 ## Open questions
 
-All seven starting questions are answered (see Decisions). Still open:
-
-1. **Which Macs**, exactly (Mac Pro, or Mac Studio / Mac mini with a
-   Thunderbolt PCIe chassis, and which chassis)? This sets how many
-   2160p layers are realistic.
-2. **DeckLink SDK in CI:** the macOS builds testers install must include
-   DeckLink support, so CI needs the SDK's API headers. Either the SDK
-   licence allows committing them, or CI downloads them from a private
-   location. Needs a look at the licence (milestone 1.3).
+1. **Which Mac mini chip** (M4 or M4 Pro), and is the enclosure
+   Thunderbolt 3/4 or 5? Sets the 2160p limits above.

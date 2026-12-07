@@ -60,8 +60,10 @@ tester with that hardware; everything else is tested offline on Linux.
 
 - `VideoOutput` trait. `WindowOutput`: plays to a window on the Mac, for
   testing without a card and as a confidence monitor.
-- **Decision first:** how CI gets the DeckLink API headers (licence
-  check; commit them, or download from a private location).
+- DeckLink API headers committed under `third_party/decklink-sdk/`
+  (see the brief); refresh them from the latest SDK download.
+- Measure the Thunderbolt enclosure's real throughput with 2160p
+  outputs (**card**); output setup warns past the measured limit.
 - `DeckLinkOutput` (macOS, `decklink` build feature): a small C++ shim
   over the DeckLink SDK behind a C interface; the API itself is loaded at
   run time from the installed Desktop Video drivers.
