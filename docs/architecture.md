@@ -1,6 +1,6 @@
 # SportsTube: architecture
 
-Status: milestone 1.3 in progress (window output done; DeckLink next). Last updated 2026-12-07.
+Status: milestone 1.3 window output done; DeckLink deferred until there is a card. Last updated 2026-12-07.
 The design and decisions are in [`BRIEF.md`](BRIEF.md); this document
 describes how the code works.
 

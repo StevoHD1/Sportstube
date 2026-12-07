@@ -9,8 +9,11 @@ render nodes. The video counterpart of
 **Status:** milestone 1.3 under way. Clips play in a window (**Playback
 test**): ProRes decoding with pre-roll, frame-accurate starts, hold,
 fades, loops, two layers and embedded-audio mixing. There's also a decode
-test (**Media check**). SDI output through the DeckLink card is next. See [`docs/BRIEF.md`](docs/BRIEF.md) for the brief,
-architecture, phases and open questions.
+test (**Media check**). Next: shows, pads and the rundown. SDI output
+through the DeckLink card comes once there's a card to test with.
+
+See [`docs/BRIEF.md`](docs/BRIEF.md) for the brief, architecture, phases
+and open questions.
 
 ## Building
 
