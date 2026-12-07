@@ -252,7 +252,7 @@ impl PrerollReader {
     /// Whether `source_frame` of `source` is decoded and waiting (or on
     /// screen). Real-time safe.
     pub fn has(&mut self, source: SourceId, source_frame: Frames) -> bool {
-        let min_tag = self.stats.min_tag.load(Ordering::Acquire);
+        let min_tag = self.drop_stale();
         self.current
             .as_deref()
             .is_some_and(|f| is(f, source, source_frame, min_tag))

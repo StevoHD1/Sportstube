@@ -187,8 +187,9 @@ fn missing_frames_repeat_the_last_and_are_counted() {
             .load(std::sync::atomic::Ordering::Relaxed)
             >= 1
     );
-    // Re-cueing from the engine's position recovers.
-    rig.preroll.cue(Arc::clone(&tl), PathStart::at(18));
+    // A fresh cue from the engine's position recovers (the queued frames
+    // are for the old position, so they're dropped).
+    rig.preroll.cue_fresh(Arc::clone(&tl), PathStart::at(18));
     rig.frame += 1;
     let next: Vec<_> = (0..2).filter_map(|_| rig.step()).map(|(f, _)| f).collect();
     assert_eq!(next, [8, 9]);
