@@ -72,6 +72,51 @@ char *stv_media_probe(const char *path, const char *format /* nullable */);
  * the main thread. */
 char *stv_media_benchmark(const char *path, uint32_t streams, uint32_t frames, bool keyed);
 
+/* ---- Outputs ------------------------------------------------------------ */
+
+/* An output: its engine, players and clock. Calls may come from any
+ * thread. */
+typedef struct StvOutput StvOutput;
+
+/* Opens a window output (no card; the app shows its picture) in `format`
+ * ("1080p59.94"). `keyed` decodes fill + key; `audio_channels` is 2 to 16.
+ * NULL on failure. */
+StvOutput *stv_output_open_window(const char *format, bool keyed, uint16_t audio_channels);
+
+/* Stops and frees an output. NULL is ignored. */
+void stv_output_close(StvOutput *output);
+
+/* Loads a media file on `player` (0 to 3). `at_end` is "stop", "hold" or
+ * "loop". Returns the clip's properties as JSON, NULL on failure. SLOW:
+ * call off the main thread. */
+char *stv_output_load(const StvOutput *output, uint32_t player, const char *path, const char *at_end);
+
+StvStatus stv_output_unload(const StvOutput *output, uint32_t player);
+
+/* Plays `player` from the top a few frames from now, fading in over
+ * `fade_in` frames (0 = cut). */
+StvStatus stv_output_play(const StvOutput *output, uint32_t player, uint32_t fade_in);
+
+/* Freezes `player` on the frame it shows; resume continues after it. */
+StvStatus stv_output_hold(const StvOutput *output, uint32_t player);
+StvStatus stv_output_resume(const StvOutput *output, uint32_t player);
+
+/* Cuts `player` off the output. */
+StvStatus stv_output_stop(const StvOutput *output, uint32_t player);
+
+/* Fades `player` out over `frames`, then stops it. */
+StvStatus stv_output_fade_out(const StvOutput *output, uint32_t player, uint32_t frames);
+
+/* Status as JSON: format, frame, timecode, counters (rendered, skipped,
+ * repeated, empty, decoded, decode_errors, last_error), peaks of channels
+ * 1 and 2, and players (clip, state, position, length). */
+char *stv_output_status(const StvOutput *output);
+
+/* Copies the newest picture, scaled to width x height BGRA (width * 4
+ * bytes a row), into dst (len bytes). False if none yet or dst is too
+ * small. */
+bool stv_output_preview(const StvOutput *output, uint8_t *dst, size_t len, uint32_t width, uint32_t height);
+
 #ifdef __cplusplus
 }
 #endif

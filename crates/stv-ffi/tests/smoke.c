@@ -36,6 +36,21 @@ int main(void) {
     CHECK(stv_last_error_message(NULL, 0) > 0);
     CHECK(stv_media_probe(NULL, NULL) == NULL);
 
+    StvOutput *out = stv_output_open_window("720p50", true, 2);
+    CHECK(out != NULL);
+    CHECK(stv_output_open_window("720p49", false, 2) == NULL);
+    CHECK(stv_output_load(out, 0, "/no/such/clip.mov", "stop") == NULL);
+    CHECK(stv_output_play(out, 0, 0) == STV_STATUS_INVALID_ARGUMENT);
+    CHECK(stv_output_hold(NULL, 0) == STV_STATUS_NULL_POINTER);
+    char *status = stv_output_status(out);
+    CHECK(status != NULL && strstr(status, "\"timecode\"") != NULL);
+    stv_string_free(status);
+    static uint8_t preview[32 * 18 * 4];
+    (void)stv_output_preview(out, preview, sizeof preview, 32, 18);
+    CHECK(!stv_output_preview(out, NULL, 0, 32, 18));
+    stv_output_close(out);
+    stv_output_close(NULL);
+
     printf("ok\n");
     return 0;
 }

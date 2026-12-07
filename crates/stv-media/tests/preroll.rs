@@ -193,3 +193,44 @@ fn missing_frames_repeat_the_last_and_are_counted() {
     let next: Vec<_> = (0..2).filter_map(|_| rig.step()).map(|(f, _)| f).collect();
     assert_eq!(next, [8, 9]);
 }
+
+#[test]
+fn fresh_cue_drops_frames_from_the_old_path() {
+    let mut rig = Rig::new(4);
+    let tl = Arc::new(looping_timeline());
+    rig.ctl.load(P, (*tl).clone()).unwrap();
+    rig.preroll.cue(Arc::clone(&tl), PathStart::TOP);
+    rig.ctl.start(P, Start::RESTART).unwrap();
+    for _ in 0..5 {
+        rig.step();
+    }
+    // Let the queue fill with frames 105.. of this pass, then stop.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rig.reader.ready() < 4 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    rig.ctl.stop(P).unwrap();
+    rig.out.tick(rig.frame, &mut rig.comp);
+    rig.frame += 1;
+    rig.reader.release();
+    rig.preroll.cue_fresh(Arc::clone(&tl), PathStart::TOP);
+    rig.ctl.start(P, Start::RESTART).unwrap();
+    // The first frame is found at once (no misses): the stale frames were
+    // dropped, so there was room to decode the new ones.
+    let shown: Vec<_> = (0..3).filter_map(|_| rig.step()).collect();
+    assert_eq!(
+        shown,
+        [
+            (100, Lookup::Fresh),
+            (101, Lookup::Fresh),
+            (102, Lookup::Fresh)
+        ]
+    );
+    assert_eq!(
+        rig.reader
+            .stats()
+            .misses
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}

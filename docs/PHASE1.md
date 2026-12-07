@@ -66,7 +66,13 @@ engine so pre-roll follows loops and jumps. The decode test is in the app
 - Benchmark: how many 1080p / 2160p ProRes 422 and 4444 streams this Mac
   decodes in real time (**Mac**).
 
-## 1.3 Outputs: window and DeckLink
+## 1.3 Outputs: window and DeckLink — window output built (2026-12-07); DeckLink waiting for the SDK headers
+
+Done so far: the program renderer (engine, pre-rolls, top layer with
+fades, audio mixing), the window output, and a **Playback test** panel in
+the app. Next: the DeckLink output, once the SDK's headers are in the
+repo.
+
 
 - `VideoOutput` trait. `WindowOutput`: plays to a window on the Mac, for
   testing without a card and as a confidence monitor.

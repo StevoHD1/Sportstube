@@ -1,6 +1,6 @@
 # SportsTube: architecture
 
-Status: milestone 1.2 (decoding and pre-roll). Last updated 2026-12-07.
+Status: milestone 1.3 in progress (window output done; DeckLink next). Last updated 2026-12-07.
 The design and decisions are in [`BRIEF.md`](BRIEF.md); this document
 describes how the code works.
 
@@ -9,7 +9,7 @@ describes how the code works.
 | Crate | Role |
 |---|---|
 | `stv-engine` | Video formats, timecode, timelines and markers, players, the per-frame tick, the frame pool. No I/O, no platform code. |
-| `stv-backend` | Video outputs (milestone 1.3): DeckLink, window, offline. |
+| `stv-backend` | Outputs: the program each output renders (engine + pre-rolls + picture + audio), the window output, DeckLink (next). |
 | `stv-media` | Probing, decoding (AVFoundation on macOS, a test pattern everywhere), pre-roll, clip audio, decode benchmark. |
 | `stv-session` | The app model: show, pads, rundown, logs (milestone 1.4). |
 | `stv-control` | MIDI, OSC, phone remote (milestone 1.5). |
@@ -198,12 +198,20 @@ before it are recycled) and keeps it as the current frame, so a held
 frame is shown again without decoding. If the frame isn't there it
 repeats the current one and counts a **miss**; it never waits.
 
-When a player's path changes (fire, hold, seek, release), the session
-cues the pre-roll with the player's new `PathStart`. Frames queued for
-the old path stay usable until the output passes them. With a timed start
-a few frames ahead, the old clip keeps playing from queued frames while
-the new one is decoded, and the output switches on the start frame
-without a miss. If the queue fills with frames nobody wants (a path that
+When a player's path changes (fire, seek, release), the session cues the
+pre-roll with the player's new `PathStart`. There are three kinds of cue:
+
+- `cue_fresh`: the player isn't on screen (after a stop, or on load).
+  Everything decoded before is dropped (frames carry the cue's tag), so
+  the next start finds its frames at once.
+- `cue_switch(…, n)`: a timed start `n` frames ahead while the player is
+  on screen (a restart). The worker decodes the old path until the start
+  frame, then the new one, so the old clip plays on and the output
+  switches on the start frame without a miss.
+- `cue`: switch now, keeping what is queued.
+
+A hold needs no cue: the path just pauses, and the frames decoded ahead
+are the ones a resume needs. If the queue fills with frames nobody wants (a path that
 was left without a new cue), the reader frees one per frame so decoding
 can't stall.
 
@@ -218,6 +226,39 @@ per-stream frame rates, whether every stream kept up, and an estimate of
 how many streams would. It's in the app (Media check) and in CI (on
 GitHub's Mac, for reference only).
 
+## Outputs (`stv-backend`)
+
+```
+Output (control side)                         output thread
+  load: prepare (probe, read audio,   ──▶  Program::render(frame, picture, audio)
+        allocate pre-roll) then install      1. take new player media
+  play / hold / resume / fade / stop          2. engine tick
+  status, preview                ◀── frames  3. each layer: frame from its pre-roll
+                                             4. draw the top layer at its opacity
+                                             5. mix every layer's audio
+```
+
+- **`Program::render`** is what an output thread does each frame. New
+  media for a player (its pre-roll reader and clip audio) arrives through
+  a queue; replaced media goes back to be freed. Covered by the
+  allocation-counting test (`stv-backend/tests/realtime_safety.rs`).
+- **Picture:** for now only the top layer is drawn (layers are composited
+  on the GPU in phase 3), at its opacity: a fill + key frame's key is
+  scaled; a fill frame (v210) fades to black. Lower layers still take
+  their frames so they stay in step. Nothing on screen gives the idle
+  picture: black, and a clear key.
+- **Audio:** each layer's clip audio is mixed at its opacity (so audio
+  fades with the picture) into the output's 2 to 16 channels, as 32-bit
+  integers. Each player keeps its place in the audio, so consecutive
+  frames join without a gap even though clip and output cadences differ.
+  A held frame is silent.
+- **Starts** are timed `LEAD_FRAMES` (3) ahead, giving the pre-roll time
+  to have the first frame ready; a restart while playing takes 6.
+- **Window output:** a thread renders on a software clock (it skips
+  frames if it falls behind, as a card would drop them) into BGRA frames.
+  The app shows the newest one, scaled and keyed over black. It's the
+  output when there's no card, and later a preview.
+
 ## C ABI (`stv-ffi`)
 
 Same rules as Sportsball Jukebox: every function is panic-safe and
@@ -227,4 +268,7 @@ launch. `include/sportstube.h` is hand-written and checked by
 `tests/smoke.c` in CI.
 
 Functions so far: version and build info, `stv_formats`,
-`stv_media_probe` and `stv_media_benchmark` (JSON results).
+`stv_media_probe` and `stv_media_benchmark` (JSON results), and outputs
+(`stv_output_open_window`, load, play, hold, resume, fade out, stop,
+status as JSON, preview). Loading prepares the clip without holding the
+output's lock, so the picture keeps updating.

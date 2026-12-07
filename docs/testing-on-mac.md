@@ -36,3 +36,36 @@ ProRes 422 HQ, a ProRes 4444 clip with transparency, and the same at
 
 Please report, for each clip: codec, format, Fill + key on/off, the
 highest green stream count, and the "could decode about N streams" line.
+
+## Milestone 1.3 (part 1): playback in a window (any Mac)
+
+No card needed. This checks that clips play smoothly and frame-accurately
+before SDI output arrives.
+
+1. Under **Playback test**, pick the format of your clips (e.g.
+   **1080p59.94**). Turn on **Fill + key** for clips with transparency.
+   Click **Open Output**. The picture is black and the timecode runs.
+2. **Player 1:** click **Load Clip…** and pick a clip. A clip that
+   doesn't fit the format (size, rate, interlaced) is refused with the
+   reason.
+3. Click **Play**. The clip should start at once and play smoothly to its
+   end, with the audio meters moving if it has sound. Watch the counters
+   line under the players: **late (skipped)** and **repeated** should stay
+   at 0. Repeated frames mean decoding didn't keep up.
+4. Try each button while it plays:
+   - **Hold** freezes the picture and silences it; **Resume** carries on
+     from the next frame.
+   - **Play** again restarts from the top.
+   - **Fade Out** fades picture and sound over a second, then goes black.
+   - **Fade In** starts with a half-second fade.
+   - **Stop** cuts to black.
+5. Set **At end** to **Loop** and load again: it loops without a bump.
+   Try **Hold last frame** too.
+6. **Player 2** is on top of player 1. Load a clip on each, play player 1,
+   then player 2: player 2 covers it. Stop player 2: player 1 shows again,
+   still playing.
+7. Repeat with a 2160p clip if you'll use 4K. The preview window is
+   small; it's the counters that matter.
+
+Please report anything that looks or sounds wrong, and the counters after
+a minute of play at 1080p and at 2160p.

@@ -8,11 +8,12 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 20) {
                 header
                 if core.abiOK {
+                    PlaybackView()
                     MediaCheckView()
                 }
             }
             .padding(24)
-            .frame(maxWidth: 760)
+            .frame(maxWidth: 900)
             .frame(maxWidth: .infinity)
         }
     }

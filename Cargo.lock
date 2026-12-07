@@ -339,7 +339,11 @@ dependencies = [
 name = "stv-backend"
 version = "0.1.0"
 dependencies = [
+ "rtrb",
+ "serde",
+ "serde_json",
  "stv-engine",
+ "stv-media",
 ]
 
 [[package]]
@@ -361,6 +365,7 @@ name = "stv-ffi"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "stv-backend",
  "stv-engine",
  "stv-media",
  "stv-session",

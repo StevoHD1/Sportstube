@@ -36,6 +36,8 @@ pub struct Frame {
     data: Box<[u8]>,
     pub source: SourceId,
     pub source_frame: Frames,
+    /// Set by the filler; e.g. which cue of a pre-roll decoded it.
+    pub tag: u64,
 }
 
 impl Frame {
@@ -45,6 +47,7 @@ impl Frame {
             data: vec![0; desc.bytes()].into_boxed_slice(),
             source: SourceId(0),
             source_frame: 0,
+            tag: 0,
         }
     }
 

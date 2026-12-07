@@ -19,6 +19,17 @@ enum Core {
         return try? JSONSerialization.jsonObject(with: data)
     }
 
+    /// Frames per second of an output format, e.g. 59.94.
+    static func frameRate(of format: String) -> Double? {
+        guard let list = json(stv_formats()) as? [[String: Any]],
+              let entry = list.first(where: { $0["name"] as? String == format }),
+              let rate = entry["rate"] as? String
+        else { return nil }
+        if let value = Double(rate) { return value }
+        let parts = rate.split(separator: "/").compactMap { Double($0) }
+        return parts.count == 2 && parts[1] != 0 ? parts[0] / parts[1] : nil
+    }
+
     /// Output format names, e.g. "1080p59.94".
     static func formatNames() -> [String] {
         guard let list = json(stv_formats()) as? [[String: Any]] else { return [] }

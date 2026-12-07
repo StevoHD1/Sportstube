@@ -12,6 +12,11 @@
 //! past them, which is what makes a timed start (`Start::at`, a few frames
 //! ahead) seamless: the old clip keeps playing from queued frames while the
 //! new one is decoded, and the output switches on the start frame.
+//! Frames are only decoded so far ahead, so a start further off uses
+//! [`Preroll::cue_switch`], which keeps decoding the old path until the
+//! start frame. [`Preroll::cue_fresh`] instead drops everything decoded so far: use it
+//! when the player isn't on screen (after a stop), so the next start
+//! finds its frames at once.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,6 +53,8 @@ pub struct PrerollStats {
     pub errors: AtomicU64,
     /// Cues received.
     pub cues: AtomicU64,
+    /// Frames tagged below this are stale (see [`Preroll::cue_fresh`]).
+    min_tag: AtomicU64,
     last_error: Mutex<Option<String>>,
 }
 
@@ -65,7 +72,9 @@ impl PrerollStats {
 }
 
 enum Message {
-    Cue(Arc<Timeline>, PathStart),
+    /// Timeline, start, tag, and how many more frames of the current
+    /// path the output shows first.
+    Cue(Arc<Timeline>, PathStart, u64, Frames),
     Clear,
     Shutdown,
 }
@@ -117,7 +126,23 @@ impl Preroll {
     /// Decode along `timeline`'s path from `start` (replacing any earlier
     /// path).
     pub fn cue(&self, timeline: Arc<Timeline>, start: PathStart) {
-        let _ = self.tx.send(Message::Cue(timeline, start));
+        let tag = self.stats.min_tag.load(Ordering::Acquire);
+        let _ = self.tx.send(Message::Cue(timeline, start, tag, 0));
+    }
+
+    /// Like [`Preroll::cue`], for a path that starts `frames` output
+    /// frames from now: the current path is followed until then. For a
+    /// timed start further ahead than the pre-roll's depth.
+    pub fn cue_switch(&self, timeline: Arc<Timeline>, start: PathStart, frames: Frames) {
+        let tag = self.stats.min_tag.load(Ordering::Acquire);
+        let _ = self.tx.send(Message::Cue(timeline, start, tag, frames));
+    }
+
+    /// Like [`Preroll::cue`], but frames decoded for earlier cues are
+    /// dropped instead of shown.
+    pub fn cue_fresh(&self, timeline: Arc<Timeline>, start: PathStart) {
+        let tag = self.stats.min_tag.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.tx.send(Message::Cue(timeline, start, tag, 0));
     }
 
     /// Stop decoding (the player was stopped or unloaded).
@@ -160,22 +185,23 @@ pub struct PrerollReader {
     stats: Arc<PrerollStats>,
 }
 
-fn is(frame: &Frame, source: SourceId, source_frame: Frames) -> bool {
-    frame.source == source && frame.source_frame == source_frame
+fn is(frame: &Frame, source: SourceId, source_frame: Frames, min_tag: u64) -> bool {
+    frame.tag >= min_tag && frame.source == source && frame.source_frame == source_frame
 }
 
 impl PrerollReader {
     /// The frame to show for `source_frame` of `source`, and how it was
     /// found.
     pub fn frame(&mut self, source: SourceId, source_frame: Frames) -> (Option<&Frame>, Lookup) {
+        let min_tag = self.drop_stale();
         if self
             .current
             .as_deref()
-            .is_some_and(|f| is(f, source, source_frame))
+            .is_some_and(|f| is(f, source, source_frame, min_tag))
         {
             return (self.current.as_deref(), Lookup::Same);
         }
-        if let Some(i) = self.frames.find(|f| is(f, source, source_frame)) {
+        if let Some(i) = self.frames.find(|f| is(f, source, source_frame, min_tag)) {
             // Frames before it are for frames already passed (or a path
             // that was replaced).
             self.frames.skip(i);
@@ -198,11 +224,24 @@ impl PrerollReader {
         }
     }
 
-    /// Lets the frame on screen go (the player left the screen).
+    /// Lets the frame on screen go (the player left the screen), and
+    /// frees frames a fresh cue made stale so decoding can go on. Call it
+    /// every frame the player isn't on screen.
     pub fn release(&mut self) {
         if let Some(f) = self.current.take() {
             self.frames.recycle(f);
         }
+        self.drop_stale();
+    }
+
+    /// Frees queued frames from before a fresh cue (they are queued ahead
+    /// of the new ones). Returns the oldest tag still wanted.
+    fn drop_stale(&mut self) -> u64 {
+        let min_tag = self.stats.min_tag.load(Ordering::Acquire);
+        while self.frames.peek().is_some_and(|f| f.tag < min_tag) {
+            self.frames.skip(1);
+        }
+        min_tag
     }
 
     /// Frames decoded and waiting.
@@ -213,10 +252,14 @@ impl PrerollReader {
     /// Whether `source_frame` of `source` is decoded and waiting (or on
     /// screen). Real-time safe.
     pub fn has(&mut self, source: SourceId, source_frame: Frames) -> bool {
+        let min_tag = self.stats.min_tag.load(Ordering::Acquire);
         self.current
             .as_deref()
-            .is_some_and(|f| is(f, source, source_frame))
-            || self.frames.find(|f| is(f, source, source_frame)).is_some()
+            .is_some_and(|f| is(f, source, source_frame, min_tag))
+            || self
+                .frames
+                .find(|f| is(f, source, source_frame, min_tag))
+                .is_some()
     }
 
     fn capacity(&self) -> usize {
@@ -240,24 +283,24 @@ struct Worker {
 
 impl Worker {
     fn run(mut self) {
-        let mut cue: Option<(Arc<Timeline>, PathStart)> = None;
+        let mut cue: Option<(Arc<Timeline>, PathStart, u64)> = None;
         loop {
             // Wait for something to do.
-            let Some((timeline, start)) = cue.take() else {
+            let Some((timeline, start, tag)) = cue.take() else {
                 match self.rx.recv() {
-                    Ok(Message::Cue(t, s)) => {
+                    Ok(Message::Cue(t, s, tag, _)) => {
                         self.stats.cues.fetch_add(1, Ordering::Relaxed);
-                        cue = Some((t, s));
+                        cue = Some((t, s, tag));
                     }
                     Ok(Message::Clear) => {}
                     Ok(Message::Shutdown) | Err(_) => return,
                 }
                 continue;
             };
-            match self.follow(&timeline, start) {
-                Next::Cue(t, s) => {
+            match self.follow(&timeline, start, tag) {
+                Next::Cue(t, s, tag, _) => {
                     self.stats.cues.fetch_add(1, Ordering::Relaxed);
-                    cue = Some((t, s));
+                    cue = Some((t, s, tag));
                 }
                 Next::Idle => {}
                 Next::Shutdown => return,
@@ -266,15 +309,24 @@ impl Worker {
     }
 
     /// Decodes along one path until it ends or a message changes it.
-    fn follow(&mut self, timeline: &Timeline, start: PathStart) -> Next {
+    fn follow(&mut self, timeline: &Timeline, start: PathStart, tag: u64) -> Next {
         let mut path = timeline.path(start);
+        // A cue to switch to once this many more frames are decoded.
+        let mut switch: Option<(Frames, Next)> = None;
         loop {
-            if let Some(next) = self.check_messages(Duration::ZERO) {
+            if let Some(next) = self.check_messages(Duration::ZERO)
+                && let Some(next) = self.take_cue(next, &mut switch)
+            {
                 return next;
+            }
+            if let Some((0, _)) = switch {
+                return switch.map_or(Next::Idle, |(_, next)| next);
             }
             // Wait for a free frame (the output is using them all).
             let Some(mut frame) = self.filler.take() else {
-                if let Some(next) = self.check_messages(Duration::from_millis(1)) {
+                if let Some(next) = self.check_messages(Duration::from_millis(1))
+                    && let Some(next) = self.take_cue(next, &mut switch)
+                {
                     return next;
                 }
                 continue;
@@ -294,8 +346,11 @@ impl Worker {
                 // Path done (stopped or frozen): give the frame back and
                 // wait for the next cue.
                 self.filler.recycle_unused(frame);
+                if let Some((_, next)) = switch {
+                    return next;
+                }
                 return match self.rx.recv() {
-                    Ok(Message::Cue(t, s)) => Next::Cue(t, s),
+                    Ok(Message::Cue(t, s, tag, keep)) => Next::Cue(t, s, tag, keep),
                     Ok(Message::Clear) => Next::Idle,
                     Ok(Message::Shutdown) | Err(_) => Next::Shutdown,
                 };
@@ -304,6 +359,7 @@ impl Worker {
                 Ok(()) => {
                     frame.source = source;
                     frame.source_frame = source_frame;
+                    frame.tag = tag;
                     self.stats.decoded.fetch_add(1, Ordering::Relaxed);
                     self.filler.publish(frame);
                 }
@@ -312,6 +368,25 @@ impl Worker {
                     self.filler.recycle_unused(frame);
                 }
             }
+            if let Some((left, _)) = switch.as_mut() {
+                *left = left.saturating_sub(1);
+            }
+        }
+    }
+
+    /// A cue that switches later is kept in `switch`; anything else ends
+    /// the current path now.
+    fn take_cue(&mut self, next: Next, switch: &mut Option<(Frames, Next)>) -> Option<Next> {
+        match next {
+            Next::Cue(t, s, tag, keep) if keep > 0 => {
+                // The output shows the queued frames first; decode the
+                // rest of the old path up to the switch, plus one in case
+                // the output moved on meanwhile (extra frames are skipped).
+                let more = keep.saturating_sub(self.filler.queued() as Frames) + 1;
+                *switch = Some((more, Next::Cue(t, s, tag, 0)));
+                None
+            }
+            other => Some(other),
         }
     }
 
@@ -326,7 +401,7 @@ impl Worker {
             }
         };
         Some(match message {
-            Message::Cue(t, s) => Next::Cue(t, s),
+            Message::Cue(t, s, tag, keep) => Next::Cue(t, s, tag, keep),
             Message::Clear => Next::Idle,
             Message::Shutdown => Next::Shutdown,
         })
@@ -365,7 +440,7 @@ impl Worker {
 }
 
 enum Next {
-    Cue(Arc<Timeline>, PathStart),
+    Cue(Arc<Timeline>, PathStart, u64, Frames),
     Idle,
     Shutdown,
 }
