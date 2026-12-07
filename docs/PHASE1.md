@@ -9,7 +9,7 @@ Each milestone ends green on CI (Linux tests + macOS app build) and
 produces a `.dmg` artifact. Milestones marked **Mac** or **card** need a
 tester with that hardware; everything else is tested offline on Linux.
 
-## 1.0 Scaffold
+## 1.0 Scaffold — done (2026-12-07)
 
 - Rust workspace (`stv-engine`, `stv-backend`, `stv-media`,
   `stv-session`, `stv-control`, `stv-ffi`), toolchain pinned as in
@@ -23,7 +23,12 @@ tester with that hardware; everything else is tested offline on Linux.
 
 **Done when:** a CI-built `.dmg` opens on a Mac (**Mac**).
 
-## 1.1 Formats and the frame engine
+## 1.1 Formats and the frame engine — done (2026-12-07)
+
+See [`architecture.md`](architecture.md). Built as planned; Hold markers
+and a held state replaced audio-style Pause (a frozen frame stays on
+screen), and timed starts (`Start::at`) were added for phase 2.
+
 
 - `VideoFormat`: every format in the brief's list, with exact rational
   rates, size, progressive/interlaced, field order, and timecode

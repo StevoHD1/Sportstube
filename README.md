@@ -6,7 +6,8 @@ fill + key, and grows into a controller Mac driving several frame-locked
 render nodes. The video counterpart of
 [Sportsball Jukebox](https://github.com/StevoHD1/Sportsball-Jukebox).
 
-**Status:** milestone 1.0 (scaffold): the app builds and opens; no playback yet. See [`docs/BRIEF.md`](docs/BRIEF.md) for the brief,
+**Status:** milestone 1.1 done: video formats, timecode and the frame-accurate
+playback engine, tested offline. No decoding or output yet (milestones 1.2 and 1.3). See [`docs/BRIEF.md`](docs/BRIEF.md) for the brief,
 architecture, phases and open questions.
 
 ## Building

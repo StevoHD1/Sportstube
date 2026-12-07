@@ -248,11 +248,10 @@ Answers given 2026-12-07:
   | 1080p fill + key pair | BGRA | ~4 Gbit/s |
   | 1080p fill only | 10-bit YUV 4:2:2 | ~2.7 Gbit/s |
 
-  A Thunderbolt 3/4 enclosure carries roughly 22–25 Gbit/s of PCIe data,
-  so at **2160p59.94 expect one keyed pair, or two fill-only outputs, per
-  machine**. All four connectors are fine at 1080p and 720p. A
-  Thunderbolt 5 enclosure on a Mac mini with Thunderbolt 5 (M4 Pro) about
-  doubles that. Output setup should warn when a configuration exceeds the
+  A Thunderbolt 3/4 enclosure carries roughly 22–25 Gbit/s of PCIe data
+  (one 2160p59.94 keyed pair, or two fill-only outputs). The chosen
+  **M4 Pro + Thunderbolt 5 enclosure** about doubles that (see below).
+  All four connectors are fine at 1080p and 720p. Output setup should warn when a configuration exceeds the
   link, and the real numbers are measured on the tester's enclosure in
   milestone 1.3.
 - **ProRes decode** load on a Mac mini is measured by the milestone 1.2
@@ -275,7 +274,12 @@ Answers given 2026-12-07:
   `.dmg`. The DeckLink framework itself is loaded at run time from the
   Desktop Video drivers installed on the Mac.
 
+- **Render Macs: Mac mini with M4 Pro, Thunderbolt 5 enclosure**
+  (decided 2026-12-07). The Thunderbolt 5 PCIe link (about twice
+  Thunderbolt 3/4) should carry two 2160p59.94 fill + key pairs, or one
+  pair plus two fill-only outputs, per machine; the card's own PCIe 3.0 x8
+  interface is then the next limit. To be measured in milestone 1.3.
+
 ## Open questions
 
-1. **Which Mac mini chip** (M4 or M4 Pro), and is the enclosure
-   Thunderbolt 3/4 or 5? Sets the 2160p limits above.
+None at the moment.

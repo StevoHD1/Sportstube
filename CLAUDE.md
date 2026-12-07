@@ -1,7 +1,8 @@
 # Notes for Claude
 
-Read `docs/BRIEF.md` (design and decisions) and `docs/PHASE1.md` (current
-plan) before starting work. SportsTube reuses the design of Sportsball
+Read `docs/BRIEF.md` (design and decisions), `docs/PHASE1.md` (current
+plan) and `docs/architecture.md` (how the code works) before starting
+work. SportsTube reuses the design of Sportsball
 Jukebox (github.com/StevoHD1/Sportsball-Jukebox); when copying code from
 it, say so in the commit message.
 
@@ -14,7 +15,9 @@ it, say so in the commit message.
   allocation-counting test must cover every command and marker path.
 - **Frame accuracy.** Positions are `u64` video frames. Rates are exact
   fractions (59.94 = 60000/1001), never floats. New timeline behaviour
-  needs an offline test.
+  needs an offline test in `crates/stv-engine/tests/` (the `Harness` in
+  `tests/common` drives an engine frame by frame), and new commands or
+  marker actions must be exercised in `tests/realtime_safety.rs`.
 - **C ABI.** `crates/stv-ffi/include/sportstube.h` is hand-written.
   Update it with every exported-function or struct change; `tests/smoke.c`
   checks it, and `stv_abi_check` guards struct sizes at app launch. Every
