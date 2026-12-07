@@ -1,6 +1,6 @@
 # SportsTube: architecture
 
-Status: milestone 1.1 (formats and frame engine). Last updated 2026-12-07.
+Status: milestone 1.2 (decoding and pre-roll). Last updated 2026-12-07.
 The design and decisions are in [`BRIEF.md`](BRIEF.md); this document
 describes how the code works.
 
@@ -10,7 +10,7 @@ describes how the code works.
 |---|---|
 | `stv-engine` | Video formats, timecode, timelines and markers, players, the per-frame tick, the frame pool. No I/O, no platform code. |
 | `stv-backend` | Video outputs (milestone 1.3): DeckLink, window, offline. |
-| `stv-media` | Probing and decoding (milestone 1.2). |
+| `stv-media` | Probing, decoding (AVFoundation on macOS, a test pattern everywhere), pre-roll, clip audio, decode benchmark. |
 | `stv-session` | The app model: show, pads, rundown, logs (milestone 1.4). |
 | `stv-control` | MIDI, OSC, phone remote (milestone 1.5). |
 | `stv-ffi` | C ABI for the Swift app (`include/sportstube.h`). |
@@ -153,12 +153,70 @@ is how a GO becomes a frame-locked start across outputs and, in phase 2,
 across machines: the controller picks a frame a few frames ahead, every
 output pre-rolls, and all of them start on that frame.
 
+### Path prediction (`path.rs`)
+
+`timeline.path(start)` lists the frames a player left alone will show,
+following the same rules as the engine: jumps, loops (counting), vamps
+(they keep looping until released), holds and stops (the path ends),
+fade-outs (it ends when the fade does) and the end action. A
+`PathStart` says where playback starts and whether markers there fire.
+`tests/path.rs` runs 2000 random timelines through both the engine and
+the prediction and requires them to match exactly.
+
 ## Frame pool (`pool.rs`)
 
 Frames are allocated once, then only moved, as `Box<Frame>` through two
 lock-free queues: filled frames to the reader (output), used frames back
 to the filler (decoder). Each frame records which source frame it holds.
 The reading end never allocates or frees.
+
+## Media (`stv-media`)
+
+- `probe(path)` reads a clip's codec, size, exact frame rate, frame
+  count, scan, alpha and audio. `MediaInfo::problems_for(format)` says
+  why a clip can't play on an output as it is (size, rate or scan
+  differ; there is no scaling or rate conversion yet).
+- `Decoder` decodes frames into pool frames, in the output's pixel
+  format, and reads all of a clip's audio at 48 kHz.
+  - **macOS:** `AvDecoder` uses `AVAssetReader` (VideoToolbox does the
+    ProRes decoding, on the media engine where the chip has one). It
+    asks for BGRA (keeps ProRes 4444 alpha) or v210 directly, so there is
+    no colour conversion of our own. Seeking starts a new reader at the
+    frame. Audio tracks are read as 48 kHz float and placed side by side
+    (two stereo tracks become four channels).
+  - **Everywhere:** `TestPattern` writes the frame number into each
+    frame and makes a tone, so tests check that the right picture arrives.
+- `ClipAudio::for_frame(frame, rate)` gives the samples that go with a
+  frame, using the same cadence as the output.
+
+### Pre-roll (`preroll.rs`)
+
+One pre-roll thread per player decodes along the predicted path into a
+frame pool. On the output thread, `PrerollReader::frame(source, frame)`
+finds the frame the engine asked for among the queued ones (frames
+before it are recycled) and keeps it as the current frame, so a held
+frame is shown again without decoding. If the frame isn't there it
+repeats the current one and counts a **miss**; it never waits.
+
+When a player's path changes (fire, hold, seek, release), the session
+cues the pre-roll with the player's new `PathStart`. Frames queued for
+the old path stay usable until the output passes them. With a timed start
+a few frames ahead, the old clip keeps playing from queued frames while
+the new one is decoded, and the output switches on the start frame
+without a miss. If the queue fills with frames nobody wants (a path that
+was left without a new cue), the reader frees one per frame so decoding
+can't stall.
+
+Memory: each pre-roll holds `depth + 1` frames. At 2160p BGRA that is
+33 MB a frame, so the session (milestone 1.4) gives pre-rolls only to
+players that are loaded and likely to play.
+
+### Decode benchmark (`bench.rs`)
+
+Decodes a clip on N threads at full speed and reports total and
+per-stream frame rates, whether every stream kept up, and an estimate of
+how many streams would. It's in the app (Media check) and in CI (on
+GitHub's Mac, for reference only).
 
 ## C ABI (`stv-ffi`)
 
@@ -167,3 +225,6 @@ null-tolerant, reports failures through `StvStatus` and
 `stv_last_error_message`, and `stv_abi_check` compares struct sizes at
 launch. `include/sportstube.h` is hand-written and checked by
 `tests/smoke.c` in CI.
+
+Functions so far: version and build info, `stv_formats`,
+`stv_media_probe` and `stv_media_benchmark` (JSON results).

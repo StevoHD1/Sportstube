@@ -46,6 +46,10 @@ targets:
         LIBRARY_SEARCH_PATHS: $(SRCROOT)/../target/apple
         OTHER_LDFLAGS:
           - -lstv_ffi
+          - -framework AVFoundation
+          - -framework AVFAudio
+          - -framework CoreMedia
+          - -framework CoreVideo
           - -framework CoreFoundation
           - -framework Foundation
           - -liconv

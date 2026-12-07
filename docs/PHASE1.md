@@ -45,7 +45,12 @@ screen), and timed starts (`Start::at`) were added for phase 2.
 - Tests: marker behaviour, every format's timing over long runs (no
   drift at 59.94), and an allocation-counting real-time safety test.
 
-## 1.2 Media: probe, decode, pre-roll
+## 1.2 Media: probe, decode, pre-roll — built (2026-12-07); benchmark on the Mac mini pending
+
+See [`architecture.md`](architecture.md). Added path prediction to the
+engine so pre-roll follows loops and jumps. The decode test is in the app
+(Media check) for the tester to run on the Mac mini.
+
 
 - `stv-media` with a `Decoder` trait:
   - macOS: AVFoundation / VideoToolbox (`AVAssetReader`) through Rust

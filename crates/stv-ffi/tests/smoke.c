@@ -29,6 +29,13 @@ int main(void) {
     CHECK(stv_last_error_message(msg, sizeof msg) > 0);
     stv_string_free(NULL);
 
+    char *formats = stv_formats();
+    CHECK(formats != NULL && strstr(formats, "2160p59.94") != NULL);
+    stv_string_free(formats);
+    CHECK(stv_media_probe("/no/such/clip.mov", "1080p50") == NULL);
+    CHECK(stv_last_error_message(NULL, 0) > 0);
+    CHECK(stv_media_probe(NULL, NULL) == NULL);
+
     printf("ok\n");
     return 0;
 }

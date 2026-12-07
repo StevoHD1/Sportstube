@@ -87,10 +87,12 @@ impl FramePool {
                 desc,
                 free: free_rx,
                 ready: ready_tx,
+                spare: Vec::with_capacity(count),
             },
             FrameReader {
                 ready: ready_rx,
                 free: free_tx,
+                count,
             },
         )
     }
@@ -101,6 +103,10 @@ pub struct FrameFiller {
     desc: FrameDesc,
     free: Consumer<Box<Frame>>,
     ready: Producer<Box<Frame>>,
+    /// Frames taken but not published. Boxed, because frames only ever
+    /// move between the queues as boxes.
+    #[allow(clippy::vec_box)]
+    spare: Vec<Box<Frame>>,
 }
 
 impl FrameFiller {
@@ -110,7 +116,13 @@ impl FrameFiller {
 
     /// A frame to fill, if the reader has given any back.
     pub fn take(&mut self) -> Option<Box<Frame>> {
-        self.free.pop().ok()
+        self.spare.pop().or_else(|| self.free.pop().ok())
+    }
+
+    /// Returns a frame taken with [`FrameFiller::take`] without publishing
+    /// it (e.g. decoding failed); the next `take` hands it out again.
+    pub fn recycle_unused(&mut self, frame: Box<Frame>) {
+        self.spare.push(frame);
     }
 
     /// Hands a filled frame to the reader.
@@ -133,6 +145,7 @@ impl FrameFiller {
 pub struct FrameReader {
     ready: Consumer<Box<Frame>>,
     free: Producer<Box<Frame>>,
+    count: usize,
 }
 
 impl FrameReader {
@@ -154,9 +167,34 @@ impl FrameReader {
         }
     }
 
+    /// Frames in the pool.
+    pub fn capacity(&self) -> usize {
+        self.count
+    }
+
     /// Filled frames waiting.
     pub fn available(&self) -> usize {
         self.ready.slots()
+    }
+
+    /// Index of the first waiting frame that `matches`, without taking
+    /// any. Real-time safe.
+    pub fn find(&mut self, matches: impl Fn(&Frame) -> bool) -> Option<usize> {
+        let waiting = self.ready.slots();
+        let chunk = self.ready.read_chunk(waiting).ok()?;
+        let (a, b) = chunk.as_slices();
+        // Dropping the chunk without committing leaves the frames queued.
+        a.iter().chain(b).position(|f| matches(f))
+    }
+
+    /// Recycles the next `n` waiting frames unused.
+    pub fn skip(&mut self, n: usize) {
+        for _ in 0..n {
+            match self.ready.pop() {
+                Ok(f) => self.recycle(f),
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -192,5 +230,21 @@ mod tests {
         read.recycle(f);
         assert!(fill.take().is_some());
         assert!(fill.take().is_none());
+    }
+
+    #[test]
+    fn find_and_skip_leave_the_rest_queued() {
+        let (mut fill, mut read) = FramePool::create(4, DESC);
+        for i in 0..4 {
+            let mut f = fill.take().unwrap();
+            f.source_frame = i;
+            fill.publish(f);
+        }
+        assert_eq!(read.find(|f| f.source_frame == 2), Some(2));
+        assert_eq!(read.find(|f| f.source_frame == 9), None);
+        assert_eq!(read.available(), 4);
+        read.skip(2);
+        assert_eq!(read.pop().unwrap().source_frame, 2);
+        assert!(fill.take().is_some()); // the skipped ones came back
     }
 }

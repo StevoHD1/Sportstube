@@ -54,6 +54,24 @@ bool stv_abi_check(size_t build_info_size);
 /* What this build can do. */
 StvStatus stv_build_info(StvBuildInfo *out);
 
+/* ---- Formats and media -------------------------------------------------- */
+
+/* The output video formats, as a JSON array of
+ * {name, width, height, interlaced, rate}. Free with stv_string_free(). */
+char *stv_formats(void);
+
+/* A clip's properties as JSON (codec, size, frame_rate, frames, alpha,
+ * audio...). If format names an output format ("1080p59.94"), "problems"
+ * lists why the clip can't play on it as it is. NULL on failure (see
+ * stv_last_error_message). SLOW: call off the main thread. */
+char *stv_media_probe(const char *path, const char *format /* nullable */);
+
+/* Decode test: decodes `frames` frames on each of `streams` threads, as
+ * BGRA (keyed) or 10-bit 4:2:2. Returns JSON with total_fps, real_time,
+ * estimated_real_time_streams...; NULL on failure. SLOW (seconds): call off
+ * the main thread. */
+char *stv_media_benchmark(const char *path, uint32_t streams, uint32_t frames, bool keyed);
+
 #ifdef __cplusplus
 }
 #endif

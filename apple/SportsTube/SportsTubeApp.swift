@@ -6,7 +6,7 @@ struct SportsTubeApp: App {
     var body: some Scene {
         WindowGroup("SportsTube") {
             ContentView()
-                .frame(minWidth: 640, minHeight: 400)
+                .frame(minWidth: 700, minHeight: 560)
         }
     }
 }

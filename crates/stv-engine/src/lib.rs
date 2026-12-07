@@ -18,6 +18,7 @@
 
 mod engine;
 mod format;
+mod path;
 mod pool;
 mod render;
 mod timecode;
@@ -29,6 +30,7 @@ pub use engine::{
 pub use format::{
     AUDIO_SAMPLE_RATE, FrameRate, PixelFormat, Scan, SdiLink, VideoFormat, video_bits_per_second,
 };
+pub use path::{Path, PathFrame, PathStart};
 pub use pool::{Frame, FrameDesc, FrameFiller, FramePool, FrameReader};
 pub use render::{Composition, Layer, Renderer};
 pub use timecode::{Timecode, TimecodeBase};

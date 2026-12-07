@@ -56,13 +56,37 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
-      - name: Build universal core library
+      - name: Make ProRes test clips
+        run: |
+          brew install ffmpeg
+          scripts/make-test-media.sh "$RUNNER_TEMP/media"
+          echo "STV_TEST_MEDIA=$RUNNER_TEMP/media" >> "$GITHUB_ENV"
+      - name: Test (including AVFoundation decoding of the test clips)
+        run: cargo test --workspace
+      - name: Decode benchmark (CI runner, for reference; run on the real Mac too)
+        run: |
+          cargo build --release -p stv-media --example decode_bench
+          bench=target/release/examples/decode_bench
+          {
+            echo "### Decode benchmark (GitHub macOS runner, not the show Mac)"
+            echo
+            echo "| Clip | Output | Streams | Total fps | Slowest stream fps | Real-time streams (est.) |"
+            echo "|---|---|---|---|---|---|"
+            for run in "hq-1080p5994.mov v210 1" "hq-1080p5994.mov v210 4" \
+                       "4444-alpha-1080p5994.mov bgra 2" "hq-2160p5994.mov v210 1" \
+                       "hq-2160p5994.mov v210 2" "4444-alpha-2160p5994.mov bgra 1"; do
+              set -- $run
+              $bench "$STV_TEST_MEDIA/$1" "$3" 240 "$2" > bench.json
+              jq -r --arg clip "$1" --arg out "$2" \
+                '"| \($clip) | \($out) | \(.streams) | \(.total_fps|floor) | \(.slowest_stream_fps|floor) | \(.estimated_real_time_streams*10|floor/10) |"' bench.json
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
         run: scripts/build-rust-apple.sh
       - name: C API smoke test (native)
         run: |
           cc -std=c11 -Wall -Wextra -Werror crates/stv-ffi/tests/smoke.c \
             -I crates/stv-ffi/include target/apple/libstv_ffi.a \
+            -framework AVFoundation -framework AVFAudio -framework CoreMedia -framework CoreVideo \
             -framework CoreFoundation -framework Foundation -lobjc -liconv -o smoke
           ./smoke
       - name: Generate Xcode project
