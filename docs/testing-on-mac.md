@@ -37,35 +37,42 @@ ProRes 422 HQ, a ProRes 4444 clip with transparency, and the same at
 Please report, for each clip: codec, format, Fill + key on/off, the
 highest green stream count, and the "could decode about N streams" line.
 
-## Milestone 1.3 (part 1): playback in a window (any Mac)
+## Milestone 1.4 (part 1): shows, pads and the rundown (any Mac)
 
-No card needed. This checks that clips play smoothly and frame-accurately
-before SDI output arrives.
+No card needed: the program plays in a window. This replaces the 1.3
+**Playback test**; the same counters are at the top of the **Show** tab.
 
-1. Under **Playback test**, pick the format of your clips (e.g.
-   **1080p59.94**). Turn on **Fill + key** for clips with transparency.
-   Click **Open Output**. The picture is black and the timecode runs.
-2. **Player 1:** click **Load Clip…** and pick a clip. A clip that
-   doesn't fit the format (size, rate, interlaced) is refused with the
-   reason.
-3. Click **Play**. The clip should start at once and play smoothly to its
-   end, with the audio meters moving if it has sound. Watch the counters
-   line under the players: **late (skipped)** and **repeated** should stay
-   at 0. Repeated frames mean decoding didn't keep up.
-4. Try each button while it plays:
-   - **Hold** freezes the picture and silences it; **Resume** carries on
-     from the next frame.
-   - **Play** again restarts from the top.
-   - **Fade Out** fades picture and sound over a second, then goes black.
-   - **Fade In** starts with a half-second fade.
-   - **Stop** cuts to black.
-5. Set **At end** to **Loop** and load again: it loops without a bump.
-   Try **Hold last frame** too.
-6. **Player 2** is on top of player 1. Load a clip on each, play player 1,
-   then player 2: player 2 covers it. Stop player 2: player 1 shows again,
-   still playing.
-7. Repeat with a 2160p clip if you'll use 4K. The preview window is
-   small; it's the counters that matter.
+1. On the **Show** tab, click **Settings…** and pick the format of your
+   clips (e.g. **1080p59.94**). Turn on **Fill + key** for clips with
+   transparency. The program preview goes black and the timecode runs.
+2. **Pads:** click an empty pad and choose a clip. A clip that doesn't fit
+   the format (size, rate, interlaced) shows in red under **Preflight**.
+   Give a few pads clips on the **Background** layer and one or two on
+   **Overlay** (fill + key clips are best there).
+3. Click a background pad: it plays at once. Click another background pad
+   while it plays: the picture should cut on one frame, with no black or
+   frozen frame between. Click the playing pad: it restarts from the top.
+4. Play an overlay pad over a background pad: it plays on top, and both
+   are heard. Stopping the overlay shows the background again, still
+   playing.
+5. Right-click a playing pad for **Hold** (freeze and silence; **Resume**
+   carries on) and **Stop**. Try **Stop Overlay**, **Fade All** and
+   **Stop All** (Esc). Right-click → **Edit…** to set **At the end** to
+   **Loop** or **Hold last frame**, and to set fades.
+6. **Rundown:** right-click pads → **Add to Rundown**. The first line is
+   in **standby** (it's preloaded). Press **Space** (or **GO**): it plays
+   and standby moves to the next line. The start should be instant.
+7. **Undo/redo** (⌘Z, ⇧⌘Z) after editing pads and the rundown.
+8. **Save** the show, quit, reopen it: the pads, rundown and library come
+   back. Moving the show and its clips to another folder together should
+   still find the clips.
+9. **Play log** tab: each pad you played is listed with its start time,
+   timecode and length. The files are in
+   `~/Library/Application Support/SportsTube/Play Logs`, one per UTC day.
+10. **Library** tab: add clips; they're probed and listed with format and
+    length. **Preflight** lists anything missing or in the wrong format.
+11. Repeat with 2160p clips if you'll use 4K, and watch **late
+    (skipped)** and **repeated** stay at 0.
 
-Please report anything that looks or sounds wrong, and the counters after
-a minute of play at 1080p and at 2160p.
+Please report anything that looks or sounds wrong, especially any bump
+when one pad replaces another, and the counters after a minute of play.

@@ -4,17 +4,25 @@ struct ContentView: View {
     private let core = CoreInfo.load()
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                header
-                if core.abiOK {
-                    PlaybackView()
-                    MediaCheckView()
+        VStack(alignment: .leading, spacing: 0) {
+            header
+                .padding(.horizontal, 24)
+                .padding(.vertical, 12)
+            if core.abiOK {
+                TabView {
+                    ShowView()
+                        .tabItem { Text("Show") }
+                    ScrollView {
+                        MediaCheckView()
+                            .padding(24)
+                            .frame(maxWidth: 900)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .tabItem { Text("Media Check") }
                 }
+            } else {
+                Spacer()
             }
-            .padding(24)
-            .frame(maxWidth: 900)
-            .frame(maxWidth: .infinity)
         }
     }
 

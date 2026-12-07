@@ -6,11 +6,14 @@ fill + key, and grows into a controller Mac driving several frame-locked
 render nodes. The video counterpart of
 [Sportsball Jukebox](https://github.com/StevoHD1/Sportsball-Jukebox).
 
-**Status:** milestone 1.3 under way. Clips play in a window (**Playback
-test**): ProRes decoding with pre-roll, frame-accurate starts, hold,
-fades, loops, two layers and embedded-audio mixing. There's also a decode
-test (**Media check**). Next: shows, pads and the rundown. SDI output
-through the DeckLink card comes once there's a card to test with.
+**Status:** milestone 1.4 under way. The **Show** tab plays a show in a
+window: pads on a background and an overlay layer (a pad replaces what's
+playing on its layer on the same frame), a rundown with standby and GO,
+undo/redo, a play log, preflight and a library, over ProRes decoding with
+pre-roll, fades, loops and embedded-audio mixing. There's also a decode
+test (**Media check**). Next: watch folders and thumbnails, then MIDI,
+OSC and the remote. SDI output through the DeckLink card comes once
+there's a card to test with.
 
 See [`docs/BRIEF.md`](docs/BRIEF.md) for the brief, architecture, phases
 and open questions.

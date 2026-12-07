@@ -523,6 +523,511 @@ pub unsafe extern "C" fn stv_output_preview(
     with_output(output, |o| Ok(o.preview(dst, width, height))).unwrap_or(false)
 }
 
+// ---------------------------------------------------------------------
+// Sessions: a show playing on a window output
+// ---------------------------------------------------------------------
+
+/// A session (opaque to C). Calls may come from any thread; slow ones
+/// (marked SLOW) should be made off the main thread.
+pub struct StvSession {
+    session: std::sync::Mutex<stv_session::Session>,
+    /// The session's current output, for the preview (which must not
+    /// wait for the session while it loads a clip).
+    output: std::sync::Mutex<std::sync::Arc<std::sync::Mutex<stv_backend::Output>>>,
+}
+
+fn session_error(e: stv_session::SessionError) -> StvStatus {
+    fail(StvStatus::InvalidArgument, e.to_string())
+}
+
+/// Runs `f` on the session, then refreshes the preview's output handle.
+fn with_session<R>(
+    session: *const StvSession,
+    f: impl FnOnce(&mut stv_session::Session) -> Result<R, StvStatus>,
+) -> Result<R, StvStatus> {
+    if session.is_null() {
+        return Err(fail(StvStatus::NullPointer, "session is null"));
+    }
+    // SAFETY: non-null pointers come from `stv_session_new` and stay
+    // valid until `stv_session_free` (the caller's contract).
+    let s = unsafe { &*session };
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut guard = s.session.lock().unwrap_or_else(|e| e.into_inner());
+        let result = f(&mut guard);
+        let output = guard.output();
+        drop(guard);
+        *s.output.lock().unwrap_or_else(|e| e.into_inner()) = output;
+        result
+    }))
+    .unwrap_or_else(|_| Err(fail(StvStatus::InternalError, "internal error (panic)")))
+}
+
+fn session_status<F>(session: *const StvSession, f: F) -> StvStatus
+where
+    F: FnOnce(&mut stv_session::Session) -> Result<(), stv_session::SessionError>,
+{
+    status_of(with_session(session, |s| f(s).map_err(session_error)))
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(json: &str, what: &str) -> Result<T, StvStatus> {
+    serde_json::from_str(json).map_err(|e| fail(StvStatus::InvalidArgument, format!("{what}: {e}")))
+}
+
+fn format_named(name: &str) -> Result<stv_engine::VideoFormat, StvStatus> {
+    stv_engine::VideoFormat::from_name(name)
+        .ok_or_else(|| fail(StvStatus::InvalidArgument, format!("unknown format {name}")))
+}
+
+/// A new session with an empty show in `format` ("1080p59.94"), playing
+/// to a window output. NULL on failure. Free with `stv_session_free`.
+///
+/// # Safety
+/// `format` must be a valid string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_new(format: *const c_char) -> *mut StvSession {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: forwarded caller contract.
+        let name = unsafe { read_str(format, "format") }.ok()?;
+        let format = format_named(name).ok()?;
+        let media = std::sync::Arc::new(stv_session::FileMedia);
+        let session = stv_session::Session::new_window(stv_session::Show::new(format), media)
+            .map_err(session_error)
+            .ok()?;
+        let output = session.output();
+        Some(Box::into_raw(Box::new(StvSession {
+            session: std::sync::Mutex::new(session),
+            output: std::sync::Mutex::new(output),
+        })))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| {
+        fail(StvStatus::InternalError, "couldn't start the session");
+        std::ptr::null_mut()
+    })
+}
+
+/// Stops and frees a session. NULL is ignored.
+///
+/// # Safety
+/// `session` must be null or from `stv_session_new`, not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_free(session: *mut StvSession) {
+    if session.is_null() {
+        return;
+    }
+    // SAFETY: guaranteed by the caller.
+    let boxed = unsafe { Box::from_raw(session) };
+    let _ = catch_unwind(AssertUnwindSafe(move || drop(boxed)));
+}
+
+/// Replaces the show with an empty one in `format`.
+///
+/// # Safety
+/// `session` from `stv_session_new`; `format` a valid string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_new_show(
+    session: *const StvSession,
+    format: *const c_char,
+) -> StvStatus {
+    status_of(with_session(session, |s| {
+        // SAFETY: forwarded caller contract.
+        let format = format_named(unsafe { read_str(format, "format") }?)?;
+        s.new_show(format).map_err(session_error)
+    }))
+}
+
+/// Opens a show file.
+///
+/// # Safety
+/// `session` from `stv_session_new`; `path` a valid string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_open(
+    session: *const StvSession,
+    path: *const c_char,
+) -> StvStatus {
+    status_of(with_session(session, |s| {
+        // SAFETY: forwarded caller contract.
+        let path = unsafe { read_str(path, "path") }?;
+        s.open_show(std::path::Path::new(path))
+            .map_err(session_error)
+    }))
+}
+
+/// Saves the show to `path`, or (NULL) where it was opened from.
+///
+/// # Safety
+/// `session` from `stv_session_new`; `path` null or a valid string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_save(
+    session: *const StvSession,
+    path: *const c_char,
+) -> StvStatus {
+    status_of(with_session(session, |s| {
+        let path = if path.is_null() {
+            None
+        } else {
+            // SAFETY: forwarded caller contract.
+            Some(std::path::Path::new(unsafe { read_str(path, "path") }?))
+        };
+        s.save_show(path).map_err(session_error)
+    }))
+}
+
+/// The show document as JSON (see `stv_session::Show`).
+///
+/// # Safety
+/// `session` from `stv_session_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_show(session: *const StvSession) -> *mut c_char {
+    json_call(|| {
+        let show = with_session(session, |s| Ok(s.show().clone())).ok()?;
+        serde_json::to_value(&show).ok()
+    })
+}
+
+/// Puts a pad (JSON: slot, title, file, color, layer, at_end, fade_in,
+/// fade_out) in its slot. Undoable.
+///
+/// # Safety
+/// `session` from `stv_session_new`; `pad_json` a valid string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_set_pad(
+    session: *const StvSession,
+    pad_json: *const c_char,
+) -> StvStatus {
+    status_of(with_session(session, |s| {
+        // SAFETY: forwarded caller contract.
+        let pad = parse_json(unsafe { read_str(pad_json, "pad") }?, "pad")?;
+        s.set_pad(pad).map_err(session_error)
+    }))
+}
+
+/// Empties a pad's slot. Undoable.
+///
+/// # Safety
+/// `session` from `stv_session_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_clear_pad(session: *const StvSession, slot: u32) -> StvStatus {
+    session_status(session, |s| s.clear_pad(slot))
+}
+
+/// Replaces the rundown (JSON array of {slot, note}). Undoable.
+///
+/// # Safety
+/// `session` from `stv_session_new`; `items_json` a valid string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_set_rundown(
+    session: *const StvSession,
+    items_json: *const c_char,
+) -> StvStatus {
+    status_of(with_session(session, |s| {
+        // SAFETY: forwarded caller contract.
+        let items = parse_json(unsafe { read_str(items_json, "rundown") }?, "rundown")?;
+        s.set_rundown(items).map_err(session_error)
+    }))
+}
+
+/// Renames the show. Undoable.
+///
+/// # Safety
+/// `session` from `stv_session_new`; `name` a valid string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_set_name(
+    session: *const StvSession,
+    name: *const c_char,
+) -> StvStatus {
+    status_of(with_session(session, |s| {
+        // SAFETY: forwarded caller contract.
+        let name = unsafe { read_str(name, "name") }?;
+        s.set_name(name).map_err(session_error)
+    }))
+}
+
+/// Sets the banks (JSON array of names), pads per bank and grid columns.
+/// Undoable.
+///
+/// # Safety
+/// `session` from `stv_session_new`; `banks_json` a valid string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_set_banks(
+    session: *const StvSession,
+    banks_json: *const c_char,
+    slots: u32,
+    columns: u32,
+) -> StvStatus {
+    status_of(with_session(session, |s| {
+        // SAFETY: forwarded caller contract.
+        let banks = parse_json(unsafe { read_str(banks_json, "banks") }?, "banks")?;
+        s.set_banks(banks, slots, columns).map_err(session_error)
+    }))
+}
+
+/// Sets the output format, fill + key and audio channels (2 to 16).
+/// Reopens the output: everything stops. Undoable.
+///
+/// # Safety
+/// `session` from `stv_session_new`; `format` a valid string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_set_output_format(
+    session: *const StvSession,
+    format: *const c_char,
+    keyed: bool,
+    audio_channels: u16,
+) -> StvStatus {
+    status_of(with_session(session, |s| {
+        // SAFETY: forwarded caller contract.
+        let format = format_named(unsafe { read_str(format, "format") }?)?;
+        s.set_output_format(format, keyed, audio_channels)
+            .map_err(session_error)
+    }))
+}
+
+/// Adds media files (JSON array of paths) to the show's library. Undoable.
+///
+/// # Safety
+/// `session` from `stv_session_new`; `files_json` a valid string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_add_files(
+    session: *const StvSession,
+    files_json: *const c_char,
+) -> StvStatus {
+    status_of(with_session(session, |s| {
+        // SAFETY: forwarded caller contract.
+        let files: Vec<String> = parse_json(unsafe { read_str(files_json, "files") }?, "files")?;
+        s.add_to_library(&files).map(|_| ()).map_err(session_error)
+    }))
+}
+
+/// Takes a file out of the library (pads using it keep it). Undoable.
+///
+/// # Safety
+/// `session` from `stv_session_new`; `file` a valid string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_remove_file(
+    session: *const StvSession,
+    file: *const c_char,
+) -> StvStatus {
+    status_of(with_session(session, |s| {
+        // SAFETY: forwarded caller contract.
+        let file = unsafe { read_str(file, "file") }?;
+        s.remove_from_library(file).map_err(session_error)
+    }))
+}
+
+/// Undoes the last edit (status says what it was).
+///
+/// # Safety
+/// `session` from `stv_session_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_undo(session: *const StvSession) -> StvStatus {
+    session_status(session, |s| s.undo().map(|_| ()))
+}
+
+/// Redoes the last undone edit.
+///
+/// # Safety
+/// `session` from `stv_session_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_redo(session: *const StvSession) -> StvStatus {
+    session_status(session, |s| s.redo().map(|_| ()))
+}
+
+/// Fires a pad. SLOW if its clip isn't loaded yet.
+///
+/// # Safety
+/// `session` from `stv_session_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_fire(session: *const StvSession, slot: u32) -> StvStatus {
+    session_status(session, |s| s.fire(slot).map(|_| ()))
+}
+
+/// Stops a pad (with its fade-out).
+///
+/// # Safety
+/// `session` from `stv_session_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_stop(session: *const StvSession, slot: u32) -> StvStatus {
+    session_status(session, |s| s.stop(slot))
+}
+
+/// Holds a playing pad, or resumes a held one.
+///
+/// # Safety
+/// `session` from `stv_session_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_hold(session: *const StvSession, slot: u32) -> StvStatus {
+    session_status(session, |s| s.toggle_hold(slot))
+}
+
+/// Stops a layer (0 background, 1 overlay) or everything (-1), fading
+/// over `seconds`.
+///
+/// # Safety
+/// `session` from `stv_session_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_stop_all(
+    session: *const StvSession,
+    layer: i32,
+    seconds: f64,
+) -> StvStatus {
+    let layer = match layer {
+        0 => Some(stv_session::LayerDoc::Background),
+        1 => Some(stv_session::LayerDoc::Overlay),
+        _ => None,
+    };
+    session_status(session, |s| s.stop_all(layer, seconds))
+}
+
+/// Puts rundown line `index` on standby (-1: none) and loads its pad.
+/// SLOW (loading).
+///
+/// # Safety
+/// `session` from `stv_session_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_set_standby(
+    session: *const StvSession,
+    index: i32,
+) -> StvStatus {
+    let index = usize::try_from(index).ok();
+    session_status(session, |s| s.set_standby(index))
+}
+
+/// Fires the standby line and stands by the next. SLOW (loads the next).
+///
+/// # Safety
+/// `session` from `stv_session_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_go(session: *const StvSession) -> StvStatus {
+    session_status(session, |s| s.go().map(|_| ()))
+}
+
+/// Status as JSON (show name, path, dirty, undo/redo labels, standby,
+/// output status, pads that are loaded or playing). Returns NULL with the
+/// error "busy" while the session is loading a clip: keep the last one.
+///
+/// # Safety
+/// `session` from `stv_session_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_status(session: *const StvSession) -> *mut c_char {
+    json_call(|| {
+        if session.is_null() {
+            fail(StvStatus::NullPointer, "session is null");
+            return None;
+        }
+        // SAFETY: as in `with_session`.
+        let s = unsafe { &*session };
+        let mut guard = match s.session.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                fail(StvStatus::InvalidArgument, "busy");
+                return None;
+            }
+        };
+        serde_json::to_value(guard.status()).ok()
+    })
+}
+
+/// Problems that would stop the show (missing files, clips that don't
+/// fit the format) as a JSON array. SLOW.
+///
+/// # Safety
+/// `session` from `stv_session_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_preflight(session: *const StvSession) -> *mut c_char {
+    json_call(|| {
+        let problems = with_session(session, |s| Ok(s.preflight())).ok()?;
+        serde_json::to_value(problems).ok()
+    })
+}
+
+/// The show's media files with their properties, as a JSON array. SLOW.
+///
+/// # Safety
+/// `session` from `stv_session_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_library(session: *const StvSession) -> *mut c_char {
+    json_call(|| {
+        let library = with_session(session, |s| Ok(s.library())).ok()?;
+        serde_json::to_value(library).ok()
+    })
+}
+
+/// The play log (newest last) as a JSON array.
+///
+/// # Safety
+/// `session` from `stv_session_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_log(session: *const StvSession) -> *mut c_char {
+    json_call(|| {
+        let entries = with_session(session, |s| Ok(s.log_entries().to_vec())).ok()?;
+        serde_json::to_value(entries).ok()
+    })
+}
+
+/// Forgets the play log shown in the app (files on disk stay).
+///
+/// # Safety
+/// `session` from `stv_session_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_clear_log(session: *const StvSession) -> StvStatus {
+    session_status(session, |s| {
+        s.clear_log();
+        Ok(())
+    })
+}
+
+/// Folder for the daily play log files (NULL: don't write files).
+///
+/// # Safety
+/// `session` from `stv_session_new`; `dir` null or a valid string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_set_log_dir(
+    session: *const StvSession,
+    dir: *const c_char,
+) -> StvStatus {
+    status_of(with_session(session, |s| {
+        let dir = if dir.is_null() {
+            None
+        } else {
+            // SAFETY: forwarded caller contract.
+            Some(std::path::PathBuf::from(unsafe { read_str(dir, "dir") }?))
+        };
+        s.set_log_dir(dir);
+        Ok(())
+    }))
+}
+
+/// Copies the output's newest picture, scaled to width × height BGRA,
+/// into dst. Never waits for the session. False if there's none yet.
+///
+/// # Safety
+/// `session` from `stv_session_new`; `dst` null or `len` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_preview(
+    session: *const StvSession,
+    dst: *mut u8,
+    len: usize,
+    width: u32,
+    height: u32,
+) -> bool {
+    if session.is_null() || dst.is_null() {
+        fail(StvStatus::NullPointer, "session or dst is null");
+        return false;
+    }
+    // SAFETY: guaranteed by the caller.
+    let s = unsafe { &*session };
+    // SAFETY: guaranteed by the caller.
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    catch_unwind(AssertUnwindSafe(|| {
+        let output = s.output.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
+        out.preview(dst, width, height)
+    }))
+    .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +1121,47 @@ mod tests {
         assert_eq!(played, StvStatus::InvalidArgument);
         // SAFETY: valid output, closed once.
         unsafe { stv_output_close(out) };
+    }
+
+    #[test]
+    fn session_round_trip() {
+        let format = CString::new("720p50").unwrap();
+        // SAFETY: valid string.
+        let s = unsafe { stv_session_new(format.as_ptr()) };
+        assert!(!s.is_null());
+        let pad = CString::new(r#"{"slot":0,"file":"/no/such.mov","title":"Intro"}"#).unwrap();
+        // SAFETY: valid session and string.
+        let set = unsafe { stv_session_set_pad(s, pad.as_ptr()) };
+        assert_eq!(set, StvStatus::Ok);
+        // SAFETY: valid session.
+        let show = take(unsafe { stv_session_show(s) }).unwrap();
+        assert!(show.contains("Intro"));
+        // The file doesn't exist: firing fails with a message.
+        // SAFETY: valid session.
+        let fired = unsafe { stv_session_fire(s, 0) };
+        assert_eq!(fired, StvStatus::InvalidArgument);
+        // SAFETY: valid session.
+        let problems = take(unsafe { stv_session_preflight(s) }).unwrap();
+        assert!(problems.contains("\"slot\":0"));
+        // SAFETY: valid session.
+        let status = take(unsafe { stv_session_status(s) }).unwrap();
+        assert!(status.contains("\"undo\":\"Add Pad\""));
+        // SAFETY: valid session.
+        assert_eq!(unsafe { stv_session_undo(s) }, StvStatus::Ok);
+        let bad = CString::new("not json").unwrap();
+        // SAFETY: valid session and string.
+        let refused = unsafe { stv_session_set_rundown(s, bad.as_ptr()) };
+        assert_eq!(refused, StvStatus::InvalidArgument);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let mut buf = vec![0u8; 16 * 9 * 4];
+        // SAFETY: valid session and buffer.
+        let shown = unsafe { stv_session_preview(s, buf.as_mut_ptr(), buf.len(), 16, 9) };
+        assert!(shown);
+        // SAFETY: valid session, freed once.
+        unsafe { stv_session_free(s) };
+        // SAFETY: null is allowed.
+        let went = unsafe { stv_session_go(std::ptr::null()) };
+        assert_eq!(went, StvStatus::NullPointer);
     }
 
     #[test]

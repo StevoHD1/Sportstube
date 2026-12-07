@@ -153,6 +153,15 @@ is how a GO becomes a frame-locked start across outputs and, in phase 2,
 across machines: the controller picks a frame a few frames ahead, every
 output pre-rolls, and all of them start on that frame.
 
+### Timed stops
+
+`stop_at(player, F, fade)` stops a player on output frame `F` (cut, or a
+fade-out that starts there). Timed stops are applied before timed starts
+in a tick, so stopping one player and starting another at the same frame
+swaps them with no gap: that's how a pad replaces what's playing on its
+layer. A new start or an immediate stop of the player cancels a pending
+timed stop.
+
 ### Path prediction (`path.rs`)
 
 `timeline.path(start)` lists the frames a player left alone will show,
@@ -258,6 +267,29 @@ Output (control side)                         output thread
   frames if it falls behind, as a card would drop them) into BGRA frames.
   The app shows the newest one, scaled and keyed over black. It's the
   output when there's no card, and later a preview.
+
+## Session (`stv-session`)
+
+A `Session` is the operator's show and what it's doing to one output.
+
+- **Show** (`show.rs`): a JSON `*.stvshow` file (`format:
+  "sportstube-show"`, `version: 1`) with the house format, keying, audio
+  channels, banks of pads, the rundown and the library. Clip paths are
+  stored as given and resolved against the show's folder if missing.
+  Saved atomically.
+- **Layers and players:** background uses players 0 and 1, overlay 2
+  and 3. Firing a pad loads it onto its layer's free player and starts
+  it `LEAD_FRAMES` ahead; the other player on the layer gets `stop_at`
+  the same frame. Firing the pad that's playing restarts it.
+- **Standby** preloads the next rundown item on its layer's free player;
+  **GO** fires it and moves standby on.
+- **Undo/redo** keep snapshots of the show (adapted from Jukebox).
+- **Play log** (`log.rs`): `poll` turns output events into JSON-lines
+  entries, one file per UTC day, with the start frame and timecode.
+- **Media** is behind a trait so tests use synthetic clips
+  (`test:FRAMES:TAG`).
+- The app calls in through FFI; status uses `try_lock` and reports
+  "busy" rather than wait, and the preview reads the output directly.
 
 ## C ABI (`stv-ffi`)
 

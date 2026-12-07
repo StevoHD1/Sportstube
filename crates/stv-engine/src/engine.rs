@@ -161,10 +161,14 @@ pub(crate) enum Command {
     Start(PlayerId, Start),
     Hold(PlayerId),
     Stop(PlayerId),
+    /// Stop (fading over the frames given) on an output frame.
+    StopAt(PlayerId, Frames, u32),
     Seek(PlayerId, Frames),
     Release(PlayerId),
     FadeOut(PlayerId, u32),
-    StopAll { fade: u32 },
+    StopAll {
+        fade: u32,
+    },
 }
 
 /// Heap objects the output thread is done with, freed on the control side.
@@ -328,6 +332,14 @@ impl Controller {
     /// Takes a player off screen (a cut) and rewinds it.
     pub fn stop(&mut self, player: PlayerId) -> Result<(), EngineError> {
         self.send_to(player, Command::Stop(player))
+    }
+
+    /// Takes a player off screen on output frame `at` exactly, fading
+    /// out over `fade` frames from there (0 = a cut). With a timed start of
+    /// another player on the same frame, that's a frame-accurate
+    /// replacement. A later start or stop of this player cancels it.
+    pub fn stop_at(&mut self, player: PlayerId, at: Frames, fade: u32) -> Result<(), EngineError> {
+        self.send_to(player, Command::StopAt(player, at, fade))
     }
 
     /// Moves a player's playhead. Markers exactly at the new position do

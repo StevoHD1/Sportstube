@@ -146,6 +146,14 @@ fn tick_never_allocates_or_frees() {
     h.ctl.fade_out(P2, 2).unwrap();
     guarded_ticks(&mut h, 10);
     h.ctl.start(P1, Start::RESTART.at(0)).unwrap(); // late start
+    let soon = h.frame + 2;
+    h.ctl.stop_at(P1, soon, 2).unwrap(); // timed stop with a fade
+    guarded_ticks(&mut h, 6);
+    h.ctl.start(P0, Start::RESTART).unwrap();
+    guarded_ticks(&mut h, 2);
+    let soon = h.frame + 1;
+    h.ctl.stop_at(P0, soon, 0).unwrap(); // timed cut
+    guarded_ticks(&mut h, 3);
     h.ctl.stop(P0).unwrap();
     h.ctl.stop_all(3).unwrap();
     guarded_ticks(&mut h, 10);

@@ -221,6 +221,55 @@ fn stop_cancels_a_pending_start() {
 }
 
 #[test]
+fn timed_stop_and_start_replace_on_the_same_frame() {
+    let mut h = Harness::new();
+    h.ctl.load(P0, plain(50).build().unwrap()).unwrap();
+    h.ctl.load(P1, plain(50).build().unwrap()).unwrap();
+    // P1 (on top) plays; P0 replaces it on frame 6.
+    h.ctl.start(P1, Start::RESTART).unwrap();
+    h.run(P1, 2);
+    h.ctl.start(P0, Start::RESTART.at(6)).unwrap();
+    h.ctl.stop_at(P1, 6, 0).unwrap();
+    let tops: Vec<_> = (0..6)
+        .map(|_| {
+            let layers = h.step();
+            layers.last().map(|l| (l.player, l.source_frame))
+        })
+        .collect();
+    assert_eq!(
+        tops,
+        [
+            Some((P1, 2)),
+            Some((P1, 3)),
+            Some((P1, 4)),
+            Some((P1, 5)),
+            Some((P0, 0)),
+            Some((P0, 1))
+        ]
+    );
+    assert_eq!(h.ctl.state(P1), stv_engine::PlayState::Stopped);
+}
+
+#[test]
+fn timed_stop_can_fade_and_a_new_start_cancels_it() {
+    let mut h = Harness::new();
+    h.ctl.load(P0, plain(50).build().unwrap()).unwrap();
+    h.ctl.start(P0, Start::RESTART).unwrap();
+    h.run(P0, 1);
+    h.ctl.stop_at(P0, 3, 3).unwrap();
+    // Frames 1 and 2 at full level, then a 3-frame fade, then off.
+    let levels = h.opacities(P0, 7);
+    assert_eq!(levels, [1.0, 1.0, 0.75, 0.5, 0.25, 0.0, 0.0]);
+    // A start after the stop was sent cancels it.
+    h.ctl.start(P0, Start::RESTART).unwrap();
+    h.run(P0, 1);
+    let soon = h.frame + 2;
+    h.ctl.stop_at(P0, soon, 0).unwrap();
+    h.ctl.start(P0, Start::RESUME).unwrap();
+    assert!(h.run(P0, 10).iter().all(Option::is_some));
+}
+
+#[test]
 fn audio_cadence_follows_the_output_frame() {
     let mut h = Harness::with_format(VideoFormat::Hd1080i5994);
     let samples: Vec<u32> = (0..5)

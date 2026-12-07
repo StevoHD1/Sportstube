@@ -53,6 +53,10 @@ pub struct PrerollStats {
     pub errors: AtomicU64,
     /// Cues received.
     pub cues: AtomicU64,
+    /// Frames decoded since the worker took up the latest cue.
+    pub since_cue: AtomicU64,
+    /// The worker finished its path and waits for a cue.
+    idle: std::sync::atomic::AtomicBool,
     /// Frames tagged below this are stale (see [`Preroll::cue_fresh`]).
     min_tag: AtomicU64,
     last_error: Mutex<Option<String>>,
@@ -82,6 +86,8 @@ enum Message {
 /// Control-side handle. Dropping it stops the thread.
 pub struct Preroll {
     tx: Sender<Message>,
+    /// Cues sent (the worker counts those it took up in `stats.cues`).
+    sent: AtomicU64,
     thread: Option<JoinHandle<()>>,
     stats: Arc<PrerollStats>,
 }
@@ -112,6 +118,7 @@ impl Preroll {
         (
             Preroll {
                 tx,
+                sent: AtomicU64::new(0),
                 thread,
                 stats: Arc::clone(&stats),
             },
@@ -127,6 +134,7 @@ impl Preroll {
     /// path).
     pub fn cue(&self, timeline: Arc<Timeline>, start: PathStart) {
         let tag = self.stats.min_tag.load(Ordering::Acquire);
+        self.sent.fetch_add(1, Ordering::AcqRel);
         let _ = self.tx.send(Message::Cue(timeline, start, tag, 0));
     }
 
@@ -135,6 +143,7 @@ impl Preroll {
     /// timed start further ahead than the pre-roll's depth.
     pub fn cue_switch(&self, timeline: Arc<Timeline>, start: PathStart, frames: Frames) {
         let tag = self.stats.min_tag.load(Ordering::Acquire);
+        self.sent.fetch_add(1, Ordering::AcqRel);
         let _ = self.tx.send(Message::Cue(timeline, start, tag, frames));
     }
 
@@ -142,6 +151,7 @@ impl Preroll {
     /// dropped instead of shown.
     pub fn cue_fresh(&self, timeline: Arc<Timeline>, start: PathStart) {
         let tag = self.stats.min_tag.fetch_add(1, Ordering::AcqRel) + 1;
+        self.sent.fetch_add(1, Ordering::AcqRel);
         let _ = self.tx.send(Message::Cue(timeline, start, tag, 0));
     }
 
@@ -152,6 +162,26 @@ impl Preroll {
 
     pub fn stats(&self) -> &PrerollStats {
         &self.stats
+    }
+
+    /// Waits (up to `timeout`) until `frames` frames of the latest cue are
+    /// decoded, or its path ends sooner. For the control side, before a
+    /// start, so the first frames are ready. True if they are.
+    pub fn wait_ready(&self, frames: u64, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let cues = self.stats.cues.load(Ordering::Acquire);
+            if cues >= self.sent.load(Ordering::Acquire)
+                && (self.stats.since_cue.load(Ordering::Acquire) >= frames
+                    || self.stats.idle.load(Ordering::Acquire))
+            {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -289,26 +319,32 @@ impl Worker {
             let Some((timeline, start, tag)) = cue.take() else {
                 match self.rx.recv() {
                     Ok(Message::Cue(t, s, tag, _)) => {
-                        self.stats.cues.fetch_add(1, Ordering::Relaxed);
+                        self.took_cue();
                         cue = Some((t, s, tag));
                     }
-                    Ok(Message::Clear) => {}
+                    Ok(Message::Clear) => self.stats.idle.store(true, Ordering::Release),
                     Ok(Message::Shutdown) | Err(_) => return,
                 }
                 continue;
             };
             match self.follow(&timeline, start, tag) {
                 Next::Cue(t, s, tag, _) => {
-                    self.stats.cues.fetch_add(1, Ordering::Relaxed);
+                    self.took_cue();
                     cue = Some((t, s, tag));
                 }
-                Next::Idle => {}
+                Next::Idle => self.stats.idle.store(true, Ordering::Release),
                 Next::Shutdown => return,
             }
         }
     }
 
     /// Decodes along one path until it ends or a message changes it.
+    fn took_cue(&self) {
+        self.stats.since_cue.store(0, Ordering::Release);
+        self.stats.idle.store(false, Ordering::Release);
+        self.stats.cues.fetch_add(1, Ordering::AcqRel);
+    }
+
     fn follow(&mut self, timeline: &Timeline, start: PathStart, tag: u64) -> Next {
         let mut path = timeline.path(start);
         // A cue to switch to once this many more frames are decoded.
@@ -346,6 +382,7 @@ impl Worker {
                 // Path done (stopped or frozen): give the frame back and
                 // wait for the next cue.
                 self.filler.recycle_unused(frame);
+                self.stats.idle.store(true, Ordering::Release);
                 if let Some((_, next)) = switch {
                     return next;
                 }
@@ -361,6 +398,7 @@ impl Worker {
                     frame.source_frame = source_frame;
                     frame.tag = tag;
                     self.stats.decoded.fetch_add(1, Ordering::Relaxed);
+                    self.stats.since_cue.fetch_add(1, Ordering::AcqRel);
                     self.filler.publish(frame);
                 }
                 Err(e) => {

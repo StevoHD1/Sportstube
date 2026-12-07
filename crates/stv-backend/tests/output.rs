@@ -153,3 +153,27 @@ fn status_serializes() {
     assert_eq!(json["players"][0]["clip"], "test");
     assert_eq!(json["players"][0]["length"], 10);
 }
+
+#[test]
+fn replacing_cuts_on_the_start_frame() {
+    let p1 = stv_engine::PlayerId(1);
+    let mut rig = Rig::new();
+    rig.load(p1, 100, EndAction::Stop);
+    rig.load(P0, 100, EndAction::Stop);
+    let at = rig.output.play(p1, 0).unwrap();
+    rig.run((at - rig.frame) as usize + 10);
+    // P0 (below) replaces P1 (on top): without the timed stop, P1 would
+    // keep covering it.
+    let at = rig.output.play_replacing(P0, 0, Some((p1, 0))).unwrap();
+    let before = (at - rig.frame) as usize;
+    let shown = rig.run(before + 3);
+    assert_eq!(shown[..before], some(10..10 + before as u64)[..]);
+    assert_eq!(shown[before..], some(0..3)[..]);
+    assert_eq!(rig.output.state(p1), stv_engine::PlayState::Stopped);
+    let events = rig.output.take_events();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.frame == at && e.kind == stv_engine::EventKind::Stopped { player: p1 })
+    );
+}

@@ -51,6 +51,26 @@ int main(void) {
     stv_output_close(out);
     stv_output_close(NULL);
 
+    StvSession *session = stv_session_new("720p50");
+    CHECK(session != NULL);
+    CHECK(stv_session_set_pad(session, "{\"slot\":0,\"file\":\"/no/clip.mov\"}") == STV_STATUS_OK);
+    CHECK(stv_session_fire(session, 0) == STV_STATUS_INVALID_ARGUMENT);
+    CHECK(stv_session_set_rundown(session, "[{\"slot\":0}]") == STV_STATUS_OK);
+    CHECK(stv_session_set_standby(session, -1) == STV_STATUS_OK);
+    CHECK(stv_session_go(session) == STV_STATUS_INVALID_ARGUMENT);
+    CHECK(stv_session_undo(session) == STV_STATUS_OK);
+    char *show = stv_session_show(session);
+    CHECK(show != NULL && strstr(show, "sportstube-show") != NULL);
+    stv_string_free(show);
+    char *problems = stv_session_preflight(session);
+    CHECK(problems != NULL);
+    stv_string_free(problems);
+    CHECK(stv_session_stop_all(session, -1, 0.5) == STV_STATUS_OK);
+    CHECK(stv_session_save(session, NULL) == STV_STATUS_INVALID_ARGUMENT);
+    (void)stv_session_preview(session, preview, sizeof preview, 32, 18);
+    stv_session_free(session);
+    stv_session_free(NULL);
+
     printf("ok\n");
     return 0;
 }

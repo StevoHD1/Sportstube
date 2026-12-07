@@ -13,8 +13,8 @@ use std::sync::atomic::Ordering;
 
 use serde::Serialize;
 use stv_engine::{
-    Clip, Controller, EndAction, Engine, EngineConfig, EngineError, EventKind, FrameDesc, Frames,
-    PathStart, PixelFormat, PlayState, PlayerId, SourceId, Start, TimecodeBase, Timeline,
+    Clip, Controller, EndAction, Engine, EngineConfig, EngineError, Event, EventKind, FrameDesc,
+    Frames, PathStart, PixelFormat, PlayState, PlayerId, SourceId, Start, TimecodeBase, Timeline,
     VideoFormat,
 };
 use stv_media::preroll::{OpenSource, Preroll, PrerollConfig, PrerollReader};
@@ -25,6 +25,12 @@ use crate::window::{PreviewFrames, RenderedFrame, WindowClock};
 
 /// Frames between a GO and the start, when the pre-roll is ready.
 pub const LEAD_FRAMES: Frames = 3;
+/// Before a start, wait for this many frames to be decoded…
+const READY_FRAMES: u64 = 2;
+/// …but no longer than this.
+const READY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// Events kept for `take_events` (older ones are dropped if nobody reads).
+const MAX_EVENTS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputConfig {
@@ -228,6 +234,7 @@ pub struct Output {
     program: ProgramControl,
     stats: Arc<OutputStats>,
     slots: Vec<Slot>,
+    events: Vec<Event>,
     preview: Option<PreviewFrames>,
     // Dropped last: stops the output thread after everything else.
     _clock: Option<WindowClock>,
@@ -264,6 +271,7 @@ impl Output {
             program: control,
             stats,
             slots: (0..engine.players).map(|_| Slot::default()).collect(),
+            events: Vec::new(),
             preview: None,
             _clock: None,
         };
@@ -370,6 +378,18 @@ impl Output {
     /// Plays `player` from the top (a GO). Returns the output frame it
     /// starts on.
     pub fn play(&mut self, player: PlayerId, fade_in: u32) -> Result<Frames, OutputError> {
+        self.play_replacing(player, fade_in, None)
+    }
+
+    /// Plays `player` from the top and takes `replaced` (with its fade-out
+    /// frames) off on the same frame: a frame-accurate replacement on a
+    /// layer. Returns the output frame it starts on.
+    pub fn play_replacing(
+        &mut self,
+        player: PlayerId,
+        fade_in: u32,
+        replaced: Option<(PlayerId, u32)>,
+    ) -> Result<Frames, OutputError> {
         self.update();
         let on_screen = self.controller.state(player) != PlayState::Stopped;
         let slot = self.slot(player)?;
@@ -382,17 +402,58 @@ impl Output {
             let lead = LEAD_FRAMES * 2;
             preroll.cue_switch(Arc::clone(timeline), PathStart::TOP, lead);
             lead
-        } else if slot.ready_at_top {
-            LEAD_FRAMES
         } else {
-            preroll.cue_fresh(Arc::clone(timeline), PathStart::TOP);
-            LEAD_FRAMES * 2
+            if !slot.ready_at_top {
+                preroll.cue_fresh(Arc::clone(timeline), PathStart::TOP);
+            }
+            // Usually ready already (cued on load and after each stop);
+            // right after a load, give the decoder a moment.
+            preroll.wait_ready(READY_FRAMES, READY_WAIT);
+            LEAD_FRAMES
         };
         slot.ready_at_top = false;
         let at = self.controller.frame() + lead;
         self.controller
             .start(player, Start::RESTART.fade_in(fade_in).at(at))?;
+        if let Some((other, fade)) = replaced
+            && other != player
+        {
+            self.controller.stop_at(other, at, fade)?;
+        }
         Ok(at)
+    }
+
+    /// Stops `player` on output frame `at`, fading over `fade` frames.
+    pub fn stop_at(&mut self, player: PlayerId, at: Frames, fade: u32) -> Result<(), OutputError> {
+        self.update();
+        self.controller.stop_at(player, at, fade)?;
+        Ok(())
+    }
+
+    /// Whether `player` is free to load something else: nothing loaded,
+    /// or stopped with no start waiting.
+    pub fn is_free(&mut self, player: PlayerId) -> bool {
+        self.update();
+        let stopped = self.controller.state(player) == PlayState::Stopped;
+        self.slots
+            .get(player.0 as usize)
+            .is_some_and(|s| s.preroll.is_none() || (stopped && s.ready_at_top))
+    }
+
+    /// The player's state (as of the last output frame).
+    pub fn state(&self, player: PlayerId) -> PlayState {
+        self.controller.state(player)
+    }
+
+    /// The last output frame rendered.
+    pub fn frame(&self) -> Frames {
+        self.controller.frame()
+    }
+
+    /// Engine events since the last call (start, stop, …), oldest first.
+    pub fn take_events(&mut self) -> Vec<Event> {
+        self.update();
+        std::mem::take(&mut self.events)
     }
 
     /// Freezes `player` on the frame it shows.
@@ -439,6 +500,9 @@ impl Output {
     /// back. Called by every other method; call it regularly too.
     pub fn update(&mut self) {
         while let Some(event) = self.controller.poll_event() {
+            if self.events.len() < MAX_EVENTS {
+                self.events.push(event);
+            }
             if let EventKind::Stopped { player } = event.kind
                 && self
                     .slots

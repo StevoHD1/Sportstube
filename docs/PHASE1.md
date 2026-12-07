@@ -116,6 +116,14 @@ switcher; reference lock is shown; audio is present on the SDI monitor.
 - Preflight: missing files, wrong size/rate/field order, decode load
   beyond the benchmark, outputs without reference lock.
 
+Progress: part 1 is done — show files (`stv-session`), pads on two
+layers (background, overlay; a pad replaces its layer's clip on the same
+frame via timed stop + start), rundown with standby preload and GO,
+undo/redo, play log, preflight (missing files, wrong format) and a
+library, all driven from the app's **Show** tab through the window
+output. Still to do: watch folders, thumbnails, decode-load and
+reference-lock preflight checks, the event log.
+
 ## 1.5 Control
 
 - MIDI, OSC (`/stv/…`, own default port) and the phone/tablet remote,

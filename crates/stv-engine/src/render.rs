@@ -178,6 +178,8 @@ struct Player {
     fade: Option<Fade>,
     /// A start waiting for its frame.
     pending: Option<Start>,
+    /// A stop waiting for its frame: (frame, fade frames).
+    pending_stop: Option<(Frames, u32)>,
 }
 
 impl Player {
@@ -193,6 +195,7 @@ impl Player {
             level: 1.0,
             fade: None,
             pending: None,
+            pending_stop: None,
         }
     }
 
@@ -561,6 +564,12 @@ impl Renderer {
         self.drain_commands();
 
         for p in self.players.iter_mut() {
+            if let Some((at, fade)) = p.pending_stop
+                && at <= frame
+            {
+                p.pending_stop = None;
+                p.fade_out(fade, &mut self.out);
+            }
             if let Some(start) = p.pending
                 && start.at.is_none_or(|at| at <= frame)
             {
@@ -652,6 +661,12 @@ impl Renderer {
                 // Started (or reported late) with the due starts in `tick`.
                 if let Some(p) = get(&mut self.players, id) {
                     p.pending = Some(how);
+                    p.pending_stop = None;
+                }
+            }
+            Command::StopAt(id, at, fade) => {
+                if let Some(p) = get(&mut self.players, id) {
+                    p.pending_stop = Some((at, fade));
                 }
             }
             Command::Hold(id) => {
@@ -661,6 +676,7 @@ impl Renderer {
             }
             Command::Stop(id) => {
                 if let Some(p) = get(&mut self.players, id) {
+                    p.pending_stop = None;
                     p.stop(out);
                 }
             }
