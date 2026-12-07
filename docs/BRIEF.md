@@ -1,9 +1,8 @@
-# Sportstube: project brief
+# SportsTube: project brief
 
-Status: starting brief, rebuilt 2026-12-07 from the outline agreed in the
-Sportsball Jukebox session (the original file was lost with that session's
-scratchpad). Working name: **Sportstube** (to be confirmed, see Open
-questions).
+Status: brief rebuilt 2026-12-07 from the outline agreed in the
+Sportsball Jukebox session; decisions recorded 2026-12-07 (see
+[Decisions](#decisions)). Phase 1 plan: [`PHASE1.md`](PHASE1.md).
 
 ## What it is
 
@@ -45,9 +44,9 @@ top through a hand-written C ABI, and CI that lints and tests on Linux and
 builds, packages and releases a universal `.dmg` on macOS. The structure
 carries over directly; the code carries over selectively.
 
-| From Sportsball Jukebox | Reuse in Sportstube |
+| From Sportsball Jukebox | Reuse in SportsTube |
 |---|---|
-| **Control**: MIDI listener (`midir`), OSC over UDP (`rosc`), the phone/tablet remote (HTTP server, PIN, QR, single-page UI) in `sbj-control` | Copy and adapt. Today they produce `sbj_session::ControlMessage`; here they produce Sportstube's own message type. Same rules: control threads go straight to the engine, never wait for the UI; a `0` first argument is a release and is ignored; PIN throttling as is. OSC prefix `/stv/…`, default port distinct from both QLab (53000) and Jukebox (53100). |
+| **Control**: MIDI listener (`midir`), OSC over UDP (`rosc`), the phone/tablet remote (HTTP server, PIN, QR, single-page UI) in `sbj-control` | Copy and adapt. Today they produce `sbj_session::ControlMessage`; here they produce SportsTube's own message type. Same rules: control threads go straight to the engine, never wait for the UI; a `0` first argument is a release and is ignored; PIN throttling as is. OSC prefix `/stv/…`, default port distinct from both QLab (53000) and Jukebox (53100). |
 | **Show model**: versioned JSON show file, banks of pads, logical outputs with preferred + backup device, rundown with GO/standby, undo/redo, Save With Media, preflight | Same design, new schema (`*.stvshow`). Pads route to **logical outputs** ("Main board", "Ribbon", "Concourse"), never to a device or a machine, so a show moves between venues and failover is a property of the output. |
 | **Watch folders** (`sbj-session/src/watch.rs`): settle detection, de-duplication, cloud-file download, subfolders | Copy; change the type list to video (`mov`, `mp4`, `m4v`, `mxf` later) and add a "probe" step (codec, size, frame rate, alpha) before a file is accepted. Replays exported during the game land in a watch folder and appear in the library. |
 | **Logs**: JSON-lines play log per UTC day (licensing/sponsor reports), event log, diagnostics | Copy; entries gain output, machine and frame-accurate start/stop times. Sponsor reporting matters even more for video. |
@@ -94,9 +93,10 @@ logs, watch folders) into a common crate or repo that both depend on.
 ### Controller Mac and render nodes
 
 - **Phase 1:** one Mac is both controller and renderer.
-- **Phase 2:** a **controller** Mac runs the UI, show, control inputs and
-  logs. **Render nodes** (headless Macs, each with one or more DeckLink
-  cards) own their outputs. The same app runs in either role.
+- **Phase 2:** **every Mac renders.** One of them is also the
+  **controller**: it runs the UI, show, control inputs and logs. The
+  others are **render nodes** that own their outputs. All run the same
+  app; the controller role is a setting, not a different build.
 - The controller sends **intents with a start time** ("output Ribbon:
   play clip X from frame 0 at shared-clock frame T"), never frames.
   Media is copied to each node ahead of time (show sync), and each node
@@ -120,6 +120,8 @@ logs, watch folders) into a common crate or repo that both depend on.
 
 ### The video pipeline
 
+- Media is **local files on each Mac**, mostly ProRes (422 family, and
+  4444 for alpha).
 - Decoding runs on background threads into a **pre-roll buffer** of
   ready frames per layer (hardware ProRes decode on Apple silicon Pro/Max/
   Ultra chips; otherwise VideoToolbox/software). The output thread never
@@ -131,9 +133,9 @@ logs, watch folders) into a common crate or repo that both depend on.
 - If a decoder falls behind, the output repeats the last frame and counts
   it; it never blocks. Preflight warns about clips the machine can't
   decode in real time.
-- Frame rate: an output runs at one format (e.g. 1080p59.94). A clip at a
-  different rate is converted when loaded or flagged in preflight;
-  phase 1 may simply require matching rates.
+- Formats: one **house format** per show, used by every output (see
+  Decisions). A clip whose size or rate doesn't match is flagged by
+  preflight; scaling and rate conversion come later.
 
 ### Sync across outputs and machines
 
@@ -199,16 +201,61 @@ sponsor) come later and are out of scope for phases 1–3.
   many layers are realistic.
 - **Swift only builds on macOS CI**, as in Jukebox.
 
-## Open questions (answers shape the phase 1 plan)
+## Decisions
 
-1. **Video formats:** which resolution(s) and frame rate(s)? (1080p59.94,
-   1080p50, 1080i, 2160p?) Do LED boards or ribbons need unusual sizes?
-2. **DeckLink models** owned or planned (e.g. DeckLink 8K Pro, Duo 2,
-   Quad 2, Mini Monitor 4K)? This decides how many outputs and fill + key
-   pairs each machine has, and whether each card has a reference input.
-3. **Genlock:** is a house reference available at the venues?
-4. **Product name:** keep **Sportstube**, or something else?
-5. **Target Macs:** which models (chip) will render?
-6. **Audio:** embedded SDI audio only, an audio interface, or both?
-7. **Media sources:** mostly pre-made ProRes, or also replay exports
-   (H.264/HEVC) arriving in watch folders mid-game?
+Answers given 2026-12-07:
+
+| Question | Decision |
+|---|---|
+| Video formats | The standard SDI formats: **720p, 1080i, 1080p, 2160p** at their standard rates (see below). |
+| DeckLink model | **DeckLink 8K Pro** (four bidirectional 12G-SDI connectors and a reference input). |
+| Genlock | **Available.** Frame-locked multi-machine output is the normal mode, not an option. |
+| Product name | **SportsTube** for now. Code prefix `stv`, show files `*.stvshow`. |
+| Which Macs render | **All of them.** The controller also renders (see "Controller Mac and render nodes"). |
+| Audio | **SDI embedded** only. No audio interface output in phase 1. |
+| Media | **Local files**, mostly **ProRes**. |
+
+### What that means for the design
+
+- **Format list (phase 1):**
+  - 720p 50, 59.94, 60
+  - 1080i 50, 59.94, 60
+  - 1080p 23.98, 24, 25, 29.97, 30, 50, 59.94, 60
+  - 2160p 23.98, 24, 25, 29.97, 30, 50, 59.94, 60 (single-link 12G-SDI)
+
+  Rates are stored as exact fractions (59.94 = 60000/1001), never floats.
+  Interlaced formats run the engine in **frames** (one frame = two
+  fields); clips cut and loop on frame boundaries, and field order is
+  checked by preflight.
+- **One house format per show**, shared by every output on every
+  machine. Genlocked outputs of mixed rates are possible but not needed
+  yet, and one format keeps preflight and sync simple.
+- **Outputs per card:** the 8K Pro's four connectors give **four
+  fill-only outputs, or two fill + key pairs, or one pair plus two
+  fill-only outputs**. The card's connector mapping is part of each
+  machine's output setup. Whether the 8K Pro's keyer supports external
+  fill + key at 2160p must be confirmed on the hardware early in phase 1.
+- **PCIe:** the 8K Pro is a PCIe card. Only a Mac Pro has slots; any other
+  Mac needs a **Thunderbolt PCIe expansion chassis**, which limits
+  bandwidth. Several 2160p BGRA streams per card should be tested on the
+  real chassis.
+- **Audio** is decoded from each clip, converted to 48 kHz and embedded
+  in the SDI output through DeckLink's scheduled audio, on the same clock
+  as the video. Channel count per output: 2 by default, up to 16.
+  `sbj-engine` is not used for output in phase 1; its design is still the
+  template.
+- **Media sync** across machines (phase 2) means *checking* each node has
+  the same files (path, size, hash), not copying them. Copying can be
+  added later.
+
+## Open questions
+
+All seven starting questions are answered (see Decisions). Still open:
+
+1. **Which Macs**, exactly (Mac Pro, or Mac Studio / Mac mini with a
+   Thunderbolt PCIe chassis, and which chassis)? This sets how many
+   2160p layers are realistic.
+2. **DeckLink SDK in CI:** the macOS builds testers install must include
+   DeckLink support, so CI needs the SDK's API headers. Either the SDK
+   licence allows committing them, or CI downloads them from a private
+   location. Needs a look at the licence (milestone 1.3).

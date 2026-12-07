@@ -1,4 +1,4 @@
-# Sportstube
+# SportsTube
 
 A high-reliability video playback server for live sports: a native macOS
 app that fires clips over SDI through Blackmagic DeckLink cards, including

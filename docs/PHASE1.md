@@ -1,0 +1,119 @@
+# SportsTube phase 1 plan: one Mac, one DeckLink 8K Pro
+
+Goal: an operator on one Mac fires ProRes clips from pads and a rundown,
+and they play out frame-accurately over SDI (fill-only and fill + key)
+with embedded audio, locked to house reference. See [`BRIEF.md`](BRIEF.md)
+for the design and decisions.
+
+Each milestone ends green on CI (Linux tests + macOS app build) and
+produces a `.dmg` artifact. Milestones marked **Mac** or **card** need a
+tester with that hardware; everything else is tested offline on Linux.
+
+## 1.0 Scaffold
+
+- Rust workspace (`stv-engine`, `stv-backend`, `stv-media`,
+  `stv-session`, `stv-control`, `stv-ffi`), toolchain pinned as in
+  Jukebox.
+- CI, `build-rust-apple.sh`, `make-dmg.sh`, XcodeGen `project.yml`,
+  release on `v*` tags: copied from Jukebox and renamed.
+- `CLAUDE.md` with the hard rules (real-time safety, frame accuracy, C
+  header in step, Swift 5 / macOS 14.2).
+- Swift app that launches, shows an empty window and the engine version
+  through the C ABI.
+
+**Done when:** a CI-built `.dmg` opens on a Mac (**Mac**).
+
+## 1.1 Formats and the frame engine
+
+- `VideoFormat`: every format in the brief's list, with exact rational
+  rates, size, progressive/interlaced, field order, and timecode
+  (including drop-frame for 29.97/59.94).
+- Frame timeline: clips placed on a timeline of `u64` frames, with
+  markers: Jump, Loop (n times or vamp), Hold (freeze on a frame), Stop,
+  Fade to black / fade key out, Start/Stop another player.
+  Built and validated on the control side, swapped in whole.
+- Output thread model: per output, a fixed set of players and a
+  **preallocated frame pool** (a 2160p BGRA frame is ~33 MB, so frames
+  are never allocated while playing). Commands in, events out, garbage
+  back, as in Jukebox.
+- `OfflineOutput` that runs the engine frame by frame in tests.
+- Tests: marker behaviour, every format's timing over long runs (no
+  drift at 59.94), and an allocation-counting real-time safety test.
+
+## 1.2 Media: probe, decode, pre-roll
+
+- `stv-media` with a `Decoder` trait:
+  - macOS: AVFoundation / VideoToolbox (`AVAssetReader`) through Rust
+    bindings (`objc2` crates), outputting BGRA (with alpha for 4444) or
+    10-bit 4:2:2.
+  - Linux/tests: a synthetic decoder that makes numbered test frames and
+    tone, so the whole pipeline is tested without files or a Mac.
+- Probe: codec, size, rate, field order, alpha, audio channels and rate.
+- Pre-roll buffer per player: decode ahead on a background thread; the
+  output thread only takes ready frames. A late frame repeats the
+  previous one and is counted.
+- Audio: decode, convert to 48 kHz, keep frame-aligned for embedding.
+- Benchmark: how many 1080p / 2160p ProRes 422 and 4444 streams this Mac
+  decodes in real time (**Mac**).
+
+## 1.3 Outputs: window and DeckLink
+
+- `VideoOutput` trait. `WindowOutput`: plays to a window on the Mac, for
+  testing without a card and as a confidence monitor.
+- **Decision first:** how CI gets the DeckLink API headers (licence
+  check; commit them, or download from a private location).
+- `DeckLinkOutput` (macOS, `decklink` build feature): a small C++ shim
+  over the DeckLink SDK behind a C interface; the API itself is loaded at
+  run time from the installed Desktop Video drivers.
+  - Enumerate cards and sub-devices; report driver version, missing
+    drivers.
+  - Connector profile for the 8K Pro; fill-only and **external keyer**
+    fill + key outputs.
+  - Scheduled playback against the card clock; late/dropped frame
+    reporting.
+  - **Genlock:** reference input status (locked / unlocked / missing),
+    shown in the UI and logged.
+  - Embedded audio (2 to 16 channels), scheduled with the video.
+- Idle state per output: black, or clear key (fill black, key black).
+
+**Done when:** (**card**) a 1080p59.94 clip and a 2160p59.94 clip play
+to an SDI monitor; a ProRes 4444 clip keys cleanly over a background on a
+switcher; reference lock is shown; audio is present on the SDI monitor.
+
+## 1.4 Show, library and session
+
+- Show schema v1 (`*.stvshow`): house format, logical outputs
+  (connector or fill + key pair, idle state, backup), banks of pads,
+  rundown, library.
+- Library with watch folders (copied from Jukebox, video types, probed
+  before they're accepted) and thumbnails.
+- Pad behaviour: play mode (cut, replace, layer later), loop/vamp, hold
+  on last frame or go to idle at the end.
+- Rundown with GO and standby. Undo/redo. Play log (JSON lines per UTC
+  day, frame-accurate start/stop). Event log.
+- Preflight: missing files, wrong size/rate/field order, decode load
+  beyond the benchmark, outputs without reference lock.
+
+## 1.5 Control
+
+- MIDI, OSC (`/stv/…`, own default port) and the phone/tablet remote,
+  copied from Jukebox and adapted. Stream Deck via OSC.
+
+## 1.6 The app
+
+- Pad grid with thumbnails and remaining time, library, rundown, output
+  setup (card, connectors, keyer, reference), Now Playing per output, a
+  preview of each output, and the logs.
+
+## 1.7 Hardware test pass
+
+- `docs/testing-on-mac.md`: step-by-step checks for the tester with an
+  8K Pro, SDI monitor, switcher and reference generator. Every milestone
+  marked **card** adds its steps here.
+- Then tag `v0.1.0`.
+
+## Out of scope for phase 1
+
+Several machines (phase 2), compositing several layers on one output
+(phase 3), scaling and frame-rate conversion of clips, non-ProRes codecs
+beyond what AVFoundation decodes anyway, and audio interface output.
