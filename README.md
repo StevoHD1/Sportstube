@@ -6,5 +6,12 @@ fill + key, and grows into a controller Mac driving several frame-locked
 render nodes. The video counterpart of
 [Sportsball Jukebox](https://github.com/StevoHD1/Sportsball-Jukebox).
 
-**Status:** planning. See [`docs/BRIEF.md`](docs/BRIEF.md) for the brief,
+**Status:** milestone 1.0 (scaffold): the app builds and opens; no playback yet. See [`docs/BRIEF.md`](docs/BRIEF.md) for the brief,
 architecture, phases and open questions.
+
+## Building
+
+- Rust core: `cargo test --workspace` (any platform).
+- Mac app: on macOS, `brew install xcodegen && cd apple && xcodegen generate`,
+  then open `apple/SportsTube.xcodeproj`. CI builds a `.dmg` on every push;
+  see [`docs/install.md`](docs/install.md).

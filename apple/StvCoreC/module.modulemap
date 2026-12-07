@@ -1,0 +1,5 @@
+// Exposes the Rust core's C API to Swift as `import StvCoreC`.
+module StvCoreC {
+    header "../../crates/stv-ffi/include/sportstube.h"
+    export *
+}

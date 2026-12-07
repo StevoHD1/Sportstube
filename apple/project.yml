@@ -1,0 +1,65 @@
+# XcodeGen spec. Generate the Xcode project with:
+#   brew install xcodegen
+#   cd apple && xcodegen generate
+# The generated .xcodeproj is not committed; this file is the source of truth.
+name: SportsTube
+options:
+  bundleIdPrefix: com.sportstube
+  deploymentTarget:
+    macOS: "14.2"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.2"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  SportsTube:
+    type: application
+    platform: macOS
+    sources:
+      - path: SportsTube
+    info:
+      path: SportsTube/Info.plist
+      properties:
+        CFBundleDisplayName: SportsTube
+        CFBundleName: SportsTube
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSApplicationCategoryType: public.app-category.video
+        LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+        NSHighResolutionCapable: true
+        # macOS 15 asks before an app uses the local network (the phone
+        # remote, OSC, other SportsTube Macs); this is the explanation
+        # shown in that prompt.
+        NSLocalNetworkUsageDescription: SportsTube uses your local network so phones, tablets, Stream Deck, OSC controllers and other SportsTube Macs can control playback.
+    settings:
+      base:
+        PRODUCT_NAME: SportsTube
+        PRODUCT_BUNDLE_IDENTIFIER: com.sportstube.app
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # Rust core (built by the pre-build script) and its C module.
+        SWIFT_INCLUDE_PATHS: $(SRCROOT)/StvCoreC
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/../target/apple
+        OTHER_LDFLAGS:
+          - -lstv_ffi
+          - -framework CoreFoundation
+          - -framework Foundation
+          - -liconv
+        # No Apple Developer account yet: ad-hoc sign (required to run on
+        # Apple Silicon), no sandbox, no hardened runtime.
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+        ENABLE_HARDENED_RUNTIME: NO
+        ENABLE_APP_SANDBOX: NO
+        # The pre-build script writes into the repo's target/ directory.
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+    preBuildScripts:
+      - name: Build Rust core
+        script: '"$SRCROOT/../scripts/build-rust-apple.sh"'
+        basedOnDependencyAnalysis: false
+    scheme: {}

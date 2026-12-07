@@ -1,0 +1,12 @@
+[package]
+name = "stv-engine"
+description = "Frame-accurate video playback engine for SportsTube: formats, timelines, markers, scheduling."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

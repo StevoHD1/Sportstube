@@ -1,0 +1,13 @@
+[package]
+name = "stv-backend"
+description = "Video output abstraction for SportsTube (DeckLink, window, offline for tests)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+stv-engine.workspace = true
+
+[lints]
+workspace = true

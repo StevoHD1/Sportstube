@@ -1,0 +1,34 @@
+/* Compiles against the public header and links the static library, so CI
+ * catches drift between the header and the Rust exports. */
+#include <stdio.h>
+#include <string.h>
+#include "sportstube.h"
+
+#define CHECK(cond)                                                     \
+    do {                                                                \
+        if (!(cond)) {                                                  \
+            char msg[256];                                              \
+            stv_last_error_message(msg, sizeof msg);                    \
+            fprintf(stderr, "smoke test failed: %s (line %d): %s\n",    \
+                    #cond, __LINE__, msg);                              \
+            return 1;                                                   \
+        }                                                               \
+    } while (0)
+
+int main(void) {
+    printf("sportstube core %s\n", stv_version());
+    CHECK(stv_abi_check(sizeof(StvBuildInfo)));
+
+    StvBuildInfo info;
+    CHECK(stv_build_info(&info) == STV_STATUS_OK);
+    CHECK(strcmp(info.version, stv_version()) == 0);
+    printf("decklink: %s\n", info.decklink ? "yes" : "no");
+
+    CHECK(stv_build_info(NULL) == STV_STATUS_NULL_POINTER);
+    char msg[64];
+    CHECK(stv_last_error_message(msg, sizeof msg) > 0);
+    stv_string_free(NULL);
+
+    printf("ok\n");
+    return 0;
+}

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1f3a68"/>
+      <stop offset="1" stop-color="#0b1730"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2b9bf4"/>
+      <stop offset="1" stop-color="#1253c4"/>
+    </linearGradient>
+  </defs>
+  <!-- macOS icon grid: 824 × 824 body centred in 1024 -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <!-- screen -->
+  <rect x="200" y="250" width="624" height="410" rx="40" fill="url(#screen)" stroke="#e8eef8" stroke-width="22"/>
+  <!-- play -->
+  <path d="M452 355 L452 555 L612 455 Z" fill="#ffffff"/>
+  <!-- stand -->
+  <rect x="482" y="660" width="60" height="70" fill="#e8eef8"/>
+  <rect x="372" y="730" width="280" height="36" rx="18" fill="#e8eef8"/>
+  <!-- tally light -->
+  <circle cx="770" cy="215" r="34" fill="#ff3b30"/>
+</svg>
