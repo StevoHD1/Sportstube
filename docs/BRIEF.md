@@ -93,10 +93,10 @@ logs, watch folders) into a common crate or repo that both depend on.
 ### Controller Mac and render nodes
 
 - **Phase 1:** one Mac is both controller and renderer.
-- **Phase 2:** **every Mac renders.** One of them is also the
-  **controller**: it runs the UI, show, control inputs and logs. The
-  others are **render nodes** that own their outputs. All run the same
-  app; the controller role is a setting, not a different build.
+- **Phase 2:** **every render Mac runs a headless node** (`stv-node`,
+  decided 2026-12-12) that owns its outputs. The **operator app** runs
+  the UI, show, control inputs and logs, on its own Mac or one of the
+  render Macs, and can also play outputs itself ("This Mac").
 - The controller sends **intents with a start time** ("output Ribbon:
   play clip X from frame 0 at shared-clock frame T"), never frames.
   Media is copied to each node ahead of time (show sync), and each node
@@ -214,6 +214,8 @@ Answers given 2026-12-07:
 | Which Macs render | **All of them.** The controller also renders (see "Controller Mac and render nodes"). |
 | Audio | **SDI embedded** only. No audio interface output in phase 1. |
 | Media | **Local files**, mostly **ProRes**. |
+| Platform (2026-12-12) | **Stay on the Mac.** Hardware ProRes decoding on Apple silicon makes ProRes 4444 with alpha cheap; outputs scale by adding Macs, not by bigger machines. No hardware bought yet: buy one node first and measure. |
+| Nodes (2026-12-12) | **Headless render nodes, controlled by the operator app**, brought forward ahead of DeckLink, watch folders and control. Each render Mac runs `stv-node` (no UI, a launchd daemon); the operator app holds the show. See [`nodes.md`](nodes.md). |
 
 ### What that means for the design
 

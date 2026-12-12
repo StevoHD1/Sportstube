@@ -10,8 +10,9 @@
 use std::path::Path as FsPath;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use stv_engine::{
     Clip, Controller, EndAction, Engine, EngineConfig, EngineError, Event, EventKind, FrameDesc,
     Frames, PathStart, PixelFormat, PlayState, PlayerId, SourceId, Start, TimecodeBase, Timeline,
@@ -112,17 +113,18 @@ struct Slot {
     ready_at_top: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlayerStatus {
     pub player: u32,
     pub clip: Option<String>,
-    pub state: &'static str,
+    /// "stopped", "playing" or "held".
+    pub state: String,
     pub position: Frames,
     pub length: Frames,
     pub vamping: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputStatus {
     pub format: String,
     pub keyed: bool,
@@ -141,6 +143,15 @@ pub struct OutputStatus {
     /// Peak levels of channels 1 and 2 since the last status.
     pub peaks: [f32; 2],
     pub players: Vec<PlayerStatus>,
+}
+
+/// Where a timed start landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimedStart {
+    /// The output frame it starts on.
+    pub frame: Frames,
+    /// Frames later than asked (0 when on time).
+    pub late: Frames,
 }
 
 /// What a clip is prepared for.
@@ -236,6 +247,8 @@ pub struct Output {
     slots: Vec<Slot>,
     events: Vec<Event>,
     preview: Option<PreviewFrames>,
+    /// When frame 0 was shown, for outputs on a clock.
+    epoch: Option<Instant>,
     // Dropped last: stops the output thread after everything else.
     _clock: Option<WindowClock>,
 }
@@ -249,6 +262,7 @@ impl Output {
         let (clock, preview) =
             WindowClock::start(program, config.format, Arc::clone(&output.stats));
         output.preview = Some(preview);
+        output.epoch = Some(clock.epoch);
         output._clock = Some(clock);
         Ok(output)
     }
@@ -273,6 +287,7 @@ impl Output {
             slots: (0..engine.players).map(|_| Slot::default()).collect(),
             events: Vec::new(),
             preview: None,
+            epoch: None,
             _clock: None,
         };
         Ok((output, program))
@@ -390,37 +405,79 @@ impl Output {
         fade_in: u32,
         replaced: Option<(PlayerId, u32)>,
     ) -> Result<Frames, OutputError> {
+        Ok(self.play_at(player, fade_in, replaced, None)?.frame)
+    }
+
+    /// Like [`play_replacing`](Self::play_replacing), starting on output
+    /// frame `at` (if given). A frame too soon for the pre-roll is moved
+    /// to the first possible one, and the start says by how much.
+    pub fn play_at(
+        &mut self,
+        player: PlayerId,
+        fade_in: u32,
+        replaced: Option<(PlayerId, u32)>,
+        at: Option<Frames>,
+    ) -> Result<TimedStart, OutputError> {
         self.update();
         let on_screen = self.controller.state(player) != PlayState::Stopped;
-        let slot = self.slot(player)?;
-        let (Some(preroll), Some(timeline)) = (&slot.preroll, &slot.timeline) else {
-            return Err(OutputError::NothingLoaded);
-        };
-        let lead = if on_screen {
-            // Restarting: the old path keeps playing until the start
-            // frame, and the new one is decoded behind it.
-            let lead = LEAD_FRAMES * 2;
-            preroll.cue_switch(Arc::clone(timeline), PathStart::TOP, lead);
-            lead
-        } else {
-            if !slot.ready_at_top {
-                preroll.cue_fresh(Arc::clone(timeline), PathStart::TOP);
+        let i = player.0 as usize;
+        self.slot(player)?;
+        {
+            let slot = &mut self.slots[i];
+            let (Some(preroll), Some(timeline)) = (&slot.preroll, &slot.timeline) else {
+                return Err(OutputError::NothingLoaded);
+            };
+            if !on_screen {
+                if !slot.ready_at_top {
+                    preroll.cue_fresh(Arc::clone(timeline), PathStart::TOP);
+                }
+                // Usually ready already (cued on load and after each
+                // stop); right after a load, give the decoder a moment.
+                preroll.wait_ready(READY_FRAMES, READY_WAIT);
             }
-            // Usually ready already (cued on load and after each stop);
-            // right after a load, give the decoder a moment.
-            preroll.wait_ready(READY_FRAMES, READY_WAIT);
-            LEAD_FRAMES
-        };
+        }
+        let now = self.controller.frame();
+        // Restarting: the old path keeps playing until the start frame,
+        // and the new one is decoded behind it, so it needs longer.
+        let earliest = now
+            + if on_screen {
+                LEAD_FRAMES * 2
+            } else {
+                LEAD_FRAMES
+            };
+        let wanted = at.unwrap_or(earliest);
+        let start = wanted.max(earliest);
+        let slot = &mut self.slots[i];
+        if on_screen && let (Some(preroll), Some(timeline)) = (&slot.preroll, &slot.timeline) {
+            preroll.cue_switch(Arc::clone(timeline), PathStart::TOP, start - now);
+        }
         slot.ready_at_top = false;
-        let at = self.controller.frame() + lead;
         self.controller
-            .start(player, Start::RESTART.fade_in(fade_in).at(at))?;
+            .start(player, Start::RESTART.fade_in(fade_in).at(start))?;
         if let Some((other, fade)) = replaced
             && other != player
         {
-            self.controller.stop_at(other, at, fade)?;
+            self.controller.stop_at(other, start, fade)?;
         }
-        Ok(at)
+        Ok(TimedStart {
+            frame: start,
+            late: start - wanted,
+        })
+    }
+
+    /// When output frame `frame` is shown, for outputs on a clock.
+    pub fn frame_time(&self, frame: Frames) -> Option<Instant> {
+        let rate = self.config.format.frame_rate();
+        let nanos = u64::try_from(rate.frame_to_nanos(frame)).ok()?;
+        self.epoch?.checked_add(Duration::from_nanos(nanos))
+    }
+
+    /// The output frame shown nearest to `time`, for outputs on a clock.
+    pub fn frame_at(&self, time: Instant) -> Option<Frames> {
+        let rate = self.config.format.frame_rate();
+        let since = time.saturating_duration_since(self.epoch?).as_nanos();
+        let half = rate.frame_to_nanos(1) / 2;
+        Some(rate.nanos_to_frame(since + half))
     }
 
     /// Stops `player` on output frame `at`, fading over `fade` frames.
@@ -543,7 +600,8 @@ impl Output {
                         PlayState::Stopped => "stopped",
                         PlayState::Playing => "playing",
                         PlayState::Held => "held",
-                    },
+                    }
+                    .into(),
                     position: self.controller.position(id),
                     length: slot.timeline.as_ref().map_or(0, |t| t.length()),
                     vamping: self.controller.is_vamping(id),

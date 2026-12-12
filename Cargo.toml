@@ -15,6 +15,7 @@ stv-backend = { path = "crates/stv-backend" }
 stv-media = { path = "crates/stv-media" }
 stv-session = { path = "crates/stv-session" }
 stv-control = { path = "crates/stv-control" }
+stv-cluster = { path = "crates/stv-cluster" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -132,6 +132,28 @@ jobs:
           name: SportsTube-macOS
           path: dist/*.dmg
           retention-days: 30
+      - name: Package render node (stv-node)
+        run: |
+          scripts/make-node-package.sh "$VERSION"
+          node="target/node-package/SportsTube-Node-$VERSION/stv-node"
+          lipo -info "$node"
+          "$node" --help
+          # It starts, answers, and plays a test pattern.
+          "$node" --name "CI node" --port 53299 --no-discovery --test-media 720p50 &
+          pid=$!
+          sleep 2
+          printf '%s\n' '{"op":"hello"}' \
+            '{"op":"configure","channel":0,"config":{"format":"720p50","keyed":false,"audio_channels":2,"players":4,"preroll_depth":4}}' \
+            '{"op":"load","channel":0,"players":[0,1],"key":"k","label":"L","file":{"path":"test:100:3"},"end":"stop"}' \
+            '{"op":"play","channel":0,"player":0,"fade_in":0}' \
+            | nc -w 3 127.0.0.1 53299 | tee node-answers.txt
+          kill $pid
+          test "$(grep -c '"ok"' node-answers.txt)" = 4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SportsTube-Node-macOS
+          path: dist/*.zip
+          retention-days: 30
       - name: Publish release (version tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -142,9 +164,9 @@ jobs:
           [[ "$GITHUB_REF_NAME" == *-* ]] && prerelease="--prerelease"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             # Made on github.com ("Create new tag on publish"): attach.
-            gh release upload "$GITHUB_REF_NAME" dist/*.dmg --clobber
+            gh release upload "$GITHUB_REF_NAME" dist/*.dmg dist/*.zip --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/*.dmg $prerelease \
+            gh release create "$GITHUB_REF_NAME" dist/*.dmg dist/*.zip $prerelease \
               --title "SportsTube $VERSION" --notes-file docs/install.md
           fi
       - uses: actions/upload-artifact@v4

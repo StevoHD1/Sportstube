@@ -124,6 +124,29 @@ library, all driven from the app's **Show** tab through the window
 output. Still to do: watch folders, thumbnails, decode-load and
 reference-lock preflight checks, the event log.
 
+## Render nodes (phase 2, brought forward 2026-12-12) — part 1 built
+
+Decided with the user: render Macs run headless nodes controlled by the
+operator app, built now (before DeckLink, watch folders and control) so
+everything after is built on it. See [`nodes.md`](nodes.md).
+
+Done:
+- `stv-cluster`: the node (`stv-node`, headless, a launchd daemon via
+  `install-node.sh`), the protocol, links from the operator app (remote
+  and in-process), the clock estimate and frame-timed starts, Bonjour
+  discovery, reconnection that finds what nodes have loaded.
+- Shows (version 2) name their outputs, each on a node; pads choose an
+  output. Start delay per show (6 frames by default).
+- Preflight checks clips on each output's node (missing, unfit, size
+  differs from the operator's copy, node unreachable).
+- App: a monitor per output with its node's state, a Nodes tab, an
+  Outputs editor, an output picker on pads. CI packages
+  `SportsTube-Node-<version>.zip` and smoke-tests the node.
+
+Still to do: genlock status per card (with DeckLink), copying media to
+nodes, failover of an output to a backup node, a password for nodes, a
+GO that fires several outputs at once.
+
 ## 1.5 Control
 
 - MIDI, OSC (`/stv/…`, own default port) and the phone/tablet remote,

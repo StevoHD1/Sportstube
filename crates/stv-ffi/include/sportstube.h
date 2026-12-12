@@ -117,15 +117,17 @@ char *stv_output_status(const StvOutput *output);
  * small. */
 bool stv_output_preview(const StvOutput *output, uint8_t *dst, size_t len, uint32_t width, uint32_t height);
 
-/* ---- Sessions: a show playing on a window output ------------------------
- * Edits are undoable. JSON shapes follow the show file (snake_case keys).
- * Calls marked SLOW may load or probe clips: call them off the main
- * thread. */
+/* ---- Sessions: a show playing on its outputs ----------------------------
+ * Outputs are channels of nodes: "This Mac" (window outputs in this
+ * process) or Macs running stv-node, found on the network or added by
+ * address. Edits are undoable. JSON shapes follow the show file
+ * (snake_case keys). Calls marked SLOW may load or probe clips, or wait
+ * for a node: call them off the main thread. */
 
 typedef struct StvSession StvSession;
 
-/* A new session with an empty show in `format`, on a window output. NULL
- * on failure. */
+/* A new session with an empty show in `format`, on a window output of this
+ * Mac, browsing the network for nodes. NULL on failure. */
 StvSession *stv_session_new(const char *format);
 void stv_session_free(StvSession *session);
 
@@ -137,7 +139,8 @@ StvStatus stv_session_save(const StvSession *session, const char *path);
 char *stv_session_show(const StvSession *session);
 
 /* Edits. `pad_json`: {slot, title, file, color, layer ("background" |
- * "overlay"), at_end ("stop" | "hold" | "loop"), fade_in, fade_out}.
+ * "overlay"), at_end ("stop" | "hold" | "loop"), fade_in, fade_out,
+ * output (an output's name; "" for the first)}.
  * `items_json`: [{slot, note}]. `banks_json` and `files_json`: arrays of
  * strings. */
 StvStatus stv_session_set_pad(const StvSession *session, const char *pad_json);
@@ -145,8 +148,11 @@ StvStatus stv_session_clear_pad(const StvSession *session, uint32_t slot);
 StvStatus stv_session_set_rundown(const StvSession *session, const char *items_json);
 StvStatus stv_session_set_name(const StvSession *session, const char *name);
 StvStatus stv_session_set_banks(const StvSession *session, const char *banks_json, uint32_t slots, uint32_t columns);
-/* Reopens the output: everything stops. */
+/* Reopens every output: everything stops. */
 StvStatus stv_session_set_output_format(const StvSession *session, const char *format, bool keyed, uint16_t audio_channels);
+/* `outputs_json`: [{name, node, channel}]; `nodes_json`: [{name, address}]
+ * (nodes added by address); `start_delay`: frames from firing to air. */
+StvStatus stv_session_set_outputs(const StvSession *session, const char *outputs_json, const char *nodes_json, uint32_t start_delay);
 StvStatus stv_session_add_files(const StvSession *session, const char *files_json);
 StvStatus stv_session_remove_file(const StvSession *session, const char *file);
 StvStatus stv_session_undo(const StvSession *session);
@@ -163,9 +169,10 @@ StvStatus stv_session_stop_all(const StvSession *session, int32_t layer, double 
 StvStatus stv_session_set_standby(const StvSession *session, int32_t index);
 StvStatus stv_session_go(const StvSession *session);
 
-/* Status JSON (name, path, dirty, undo, redo, standby, output, pads,
- * log_error). NULL with the error "busy" while the session is loading:
- * keep showing the last one. */
+/* Status JSON (name, path, dirty, undo, redo, standby, outputs [{name,
+ * node, channel, link, status, error}], pads, nodes, log_error). NULL with
+ * the error "busy" while the session is loading: keep showing the last
+ * one. */
 char *stv_session_status(const StvSession *session);
 /* JSON arrays. SLOW (probing). */
 char *stv_session_preflight(const StvSession *session);
@@ -175,8 +182,9 @@ char *stv_session_log(const StvSession *session);
 StvStatus stv_session_clear_log(const StvSession *session);
 /* Folder for daily play log files (NULL: none). */
 StvStatus stv_session_set_log_dir(const StvSession *session, const char *dir);
-/* The output's picture, as stv_output_preview. Never waits. */
-bool stv_session_preview(const StvSession *session, uint8_t *dst, size_t len, uint32_t width, uint32_t height);
+/* Output `output`'s picture, as stv_output_preview. Never waits; a
+ * node's pictures arrive a moment after they're first asked for. */
+bool stv_session_preview(const StvSession *session, uint32_t output, uint8_t *dst, size_t len, uint32_t width, uint32_t height);
 
 #ifdef __cplusplus
 }

@@ -14,7 +14,7 @@ mod window;
 
 pub use output::{
     LEAD_FRAMES, Output, OutputConfig, OutputError, OutputSpec, OutputStatus, PlayerStatus,
-    PreparedClip,
+    PreparedClip, TimedStart,
 };
 pub use program::{OutputStats, PlayerMedia, Program, ProgramControl};
 pub use window::{PreviewFrames, RenderedFrame};

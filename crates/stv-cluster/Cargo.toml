@@ -1,0 +1,18 @@
+[package]
+name = "stv-cluster"
+description = "SportsTube render nodes: the node side (outputs on a Mac), the protocol, links from the operator app, the shared clock and discovery."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+stv-engine.workspace = true
+stv-backend.workspace = true
+stv-media.workspace = true
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+mdns-sd = "0.22.1"
+
+[lints]
+workspace = true

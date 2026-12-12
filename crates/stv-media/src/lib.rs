@@ -11,7 +11,7 @@
 
 use std::fmt;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use stv_engine::{Frame, FrameRate, Frames, PixelFormat, Scan, VideoFormat};
 
 mod audio;
@@ -25,7 +25,7 @@ pub use audio::ClipAudio;
 pub use test_pattern::TestPattern;
 
 /// What a media file holds.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaInfo {
     pub path: String,
     /// Video codec FourCC, e.g. "apch".
@@ -34,7 +34,10 @@ pub struct MediaInfo {
     pub codec_name: String,
     pub width: u32,
     pub height: u32,
-    #[serde(serialize_with = "rate_as_object")]
+    #[serde(
+        serialize_with = "rate_as_object",
+        deserialize_with = "rate_from_object"
+    )]
     pub frame_rate: FrameRate,
     /// Video frames in the clip.
     pub frames: Frames,
@@ -54,6 +57,19 @@ fn rate_as_object<S: serde::Serializer>(rate: &FrameRate, s: S) -> Result<S::Ok,
     st.serialize_field("den", &rate.den)?;
     st.serialize_field("name", &rate.to_string())?;
     st.end()
+}
+
+fn rate_from_object<'de, D: serde::Deserializer<'de>>(d: D) -> Result<FrameRate, D::Error> {
+    #[derive(Deserialize)]
+    struct Rate {
+        num: u32,
+        den: u32,
+    }
+    let r = Rate::deserialize(d)?;
+    if r.num == 0 || r.den == 0 {
+        return Err(serde::de::Error::custom("zero frame rate"));
+    }
+    Ok(FrameRate::new(r.num, r.den))
 }
 
 impl MediaInfo {

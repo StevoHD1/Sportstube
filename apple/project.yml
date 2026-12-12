@@ -36,6 +36,8 @@ targets:
         # remote, OSC, other SportsTube Macs); this is the explanation
         # shown in that prompt.
         NSLocalNetworkUsageDescription: SportsTube uses your local network so phones, tablets, Stream Deck, OSC controllers and other SportsTube Macs can control playback.
+        NSBonjourServices:
+          - _sportstube._tcp
     settings:
       base:
         PRODUCT_NAME: SportsTube

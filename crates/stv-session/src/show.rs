@@ -17,10 +17,14 @@ use serde::{Deserialize, Serialize};
 use stv_engine::{EndAction, FrameRate, Frames, VideoFormat};
 
 pub const SHOW_FORMAT: &str = "sportstube-show";
-pub const SHOW_VERSION: u32 = 1;
+pub const SHOW_VERSION: u32 = 2;
 /// Upper bound on pads in one bank.
 pub const MAX_PADS_PER_BANK: u32 = 64;
 pub const MAX_BANKS: usize = 32;
+/// Upper bound on outputs in a show.
+pub const MAX_OUTPUTS: usize = 16;
+/// The node in the operator app's own process.
+pub const THIS_MAC: &str = stv_cluster::THIS_MAC;
 
 fn default_banks() -> Vec<String> {
     vec!["Bank 1".into()]
@@ -36,6 +40,16 @@ fn two() -> u16 {
 }
 fn is_zero(x: &f64) -> bool {
     *x == 0.0
+}
+fn default_outputs() -> Vec<OutputDoc> {
+    vec![OutputDoc {
+        name: "Program".into(),
+        node: THIS_MAC.into(),
+        channel: 0,
+    }]
+}
+fn default_start_delay() -> u32 {
+    6
 }
 
 /// A whole show.
@@ -69,6 +83,36 @@ pub struct Show {
     /// Media files known to the show (besides those on pads).
     #[serde(default)]
     pub library: Vec<String>,
+    /// Where the show plays: named outputs, each on a node. Pads name
+    /// the output they play on (the first if none).
+    #[serde(default = "default_outputs")]
+    pub outputs: Vec<OutputDoc>,
+    /// Nodes added by address (others are found on the network).
+    #[serde(default)]
+    pub nodes: Vec<NodeDoc>,
+    /// Frames between firing a pad and its first frame on air. Gives
+    /// every node time to get the command and pre-roll, so outputs on
+    /// different Macs start on the same frame.
+    #[serde(default = "default_start_delay")]
+    pub start_delay: u32,
+}
+
+/// A named output ("Main board", "Ribbon"): channel `channel` of node
+/// `node` ([`THIS_MAC`] for the operator's own Mac).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputDoc {
+    pub name: String,
+    pub node: String,
+    #[serde(default)]
+    pub channel: u32,
+}
+
+/// A node to reach by address rather than by finding it on the network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeDoc {
+    pub name: String,
+    /// "host:port" (the port defaults to the node's).
+    pub address: String,
 }
 
 impl Default for Show {
@@ -145,6 +189,9 @@ pub struct PadDoc {
     /// Fade out when stopped, seconds (0 = cut).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub fade_out: f64,
+    /// The output it plays on, by name ("" = the show's first output).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output: String,
 }
 
 impl PadDoc {
@@ -162,6 +209,7 @@ impl PadDoc {
             at_end: AtEnd::Stop,
             fade_in: 0.0,
             fade_out: 0.0,
+            output: String::new(),
         }
     }
 }
@@ -224,6 +272,9 @@ impl Show {
             pads: Vec::new(),
             rundown: Vec::new(),
             library: Vec::new(),
+            outputs: default_outputs(),
+            nodes: Vec::new(),
+            start_delay: default_start_delay(),
         }
     }
 
@@ -292,6 +343,45 @@ impl Show {
         if self.columns == 0 {
             return bad("no columns".into());
         }
+        if self.outputs.is_empty() || self.outputs.len() > MAX_OUTPUTS {
+            return bad(format!(
+                "{} outputs (1 to {MAX_OUTPUTS})",
+                self.outputs.len()
+            ));
+        }
+        for (i, o) in self.outputs.iter().enumerate() {
+            if o.name.trim().is_empty() || o.node.trim().is_empty() {
+                return bad("an output needs a name and a node".into());
+            }
+            if o.channel >= stv_cluster::protocol::MAX_CHANNELS {
+                return bad(format!("output {} is on channel {}", o.name, o.channel + 1));
+            }
+            for other in &self.outputs[..i] {
+                if other.name == o.name {
+                    return bad(format!("two outputs called {}", o.name));
+                }
+                if other.node == o.node && other.channel == o.channel {
+                    return bad(format!(
+                        "{} and {} are the same output of {}",
+                        other.name, o.name, o.node
+                    ));
+                }
+            }
+        }
+        for (i, n) in self.nodes.iter().enumerate() {
+            if n.name.trim().is_empty() || n.address.trim().is_empty() || n.name == THIS_MAC {
+                return bad("a node needs a name and an address".into());
+            }
+            if self.nodes[..i].iter().any(|m| m.name == n.name) {
+                return bad(format!("two nodes called {}", n.name));
+            }
+        }
+        if !(1..=120).contains(&self.start_delay) {
+            return bad(format!(
+                "a start delay of {} frames (1 to 120)",
+                self.start_delay
+            ));
+        }
         let total = self.total_slots();
         let mut seen = std::collections::HashSet::new();
         for pad in &self.pads {
@@ -304,6 +394,12 @@ impl Show {
             if !(pad.fade_in >= 0.0 && pad.fade_out >= 0.0) {
                 return bad(format!("pad {} has a negative fade", pad.slot));
             }
+            if !pad.output.is_empty() && !self.outputs.iter().any(|o| o.name == pad.output) {
+                return bad(format!(
+                    "pad {} plays on unknown output {}",
+                    pad.slot, pad.output
+                ));
+            }
         }
         for item in &self.rundown {
             if !seen.contains(&item.slot) {
@@ -311,6 +407,14 @@ impl Show {
             }
         }
         Ok(())
+    }
+
+    /// Which output a pad plays on (an index into `outputs`).
+    pub fn output_of(&self, pad: &PadDoc) -> usize {
+        self.outputs
+            .iter()
+            .position(|o| o.name == pad.output)
+            .unwrap_or(0)
     }
 
     pub fn pad(&self, slot: u32) -> Option<&PadDoc> {
@@ -405,6 +509,38 @@ mod tests {
         let pad = show.pad(2).unwrap();
         assert_eq!(pad.layer, LayerDoc::Background);
         assert_eq!(pad.at_end, AtEnd::Stop);
+        // A version 1 show plays on this Mac.
+        assert_eq!(show.outputs, default_outputs());
+        assert_eq!(show.version, SHOW_VERSION);
+        assert_eq!(show.output_of(pad), 0);
+    }
+
+    #[test]
+    fn outputs_must_make_sense() {
+        let mut show = sample();
+        show.outputs.push(OutputDoc {
+            name: "Ribbon".into(),
+            node: "Node 2".into(),
+            channel: 1,
+        });
+        show.pads[0].output = "Ribbon".into();
+        assert!(show.validate().is_ok());
+        assert_eq!(show.output_of(&show.pads[0]), 1);
+        let mut bad = show.clone();
+        bad.pads[0].output = "Nowhere".into();
+        assert!(bad.validate().is_err());
+        let mut bad = show.clone();
+        bad.outputs[1].name = "Program".into();
+        assert!(bad.validate().is_err());
+        let mut bad = show.clone();
+        bad.outputs[1].node = THIS_MAC.into();
+        bad.outputs[1].channel = 0;
+        assert!(bad.validate().is_err());
+        let mut bad = show.clone();
+        bad.outputs.clear();
+        assert!(bad.validate().is_err());
+        let back = Show::from_json(&show.to_json()).unwrap();
+        assert_eq!(back, show);
     }
 
     #[test]

@@ -524,16 +524,22 @@ pub unsafe extern "C" fn stv_output_preview(
 }
 
 // ---------------------------------------------------------------------
-// Sessions: a show playing on a window output
+// Sessions: a show playing on its outputs (this Mac, render nodes)
 // ---------------------------------------------------------------------
 
 /// A session (opaque to C). Calls may come from any thread; slow ones
 /// (marked SLOW) should be made off the main thread.
 pub struct StvSession {
     session: std::sync::Mutex<stv_session::Session>,
-    /// The session's current output, for the preview (which must not
-    /// wait for the session while it loads a clip).
-    output: std::sync::Mutex<std::sync::Arc<std::sync::Mutex<stv_backend::Output>>>,
+    /// Where each output's preview comes from (previews must not wait for
+    /// the session while it loads a clip).
+    previews: std::sync::Mutex<Vec<stv_session::PreviewSource>>,
+}
+
+fn preview_sources(s: &stv_session::Session) -> Vec<stv_session::PreviewSource> {
+    (0..s.show().outputs.len())
+        .filter_map(|i| s.preview_source(i))
+        .collect()
 }
 
 fn session_error(e: stv_session::SessionError) -> StvStatus {
@@ -554,9 +560,9 @@ fn with_session<R>(
     catch_unwind(AssertUnwindSafe(|| {
         let mut guard = s.session.lock().unwrap_or_else(|e| e.into_inner());
         let result = f(&mut guard);
-        let output = guard.output();
+        let previews = preview_sources(&guard);
         drop(guard);
-        *s.output.lock().unwrap_or_else(|e| e.into_inner()) = output;
+        *s.previews.lock().unwrap_or_else(|e| e.into_inner()) = previews;
         result
     }))
     .unwrap_or_else(|_| Err(fail(StvStatus::InternalError, "internal error (panic)")))
@@ -579,7 +585,8 @@ fn format_named(name: &str) -> Result<stv_engine::VideoFormat, StvStatus> {
 }
 
 /// A new session with an empty show in `format` ("1080p59.94"), playing
-/// to a window output. NULL on failure. Free with `stv_session_free`.
+/// to a window output on this Mac and looking for render nodes on the
+/// network. NULL on failure. Free with `stv_session_free`.
 ///
 /// # Safety
 /// `format` must be a valid string.
@@ -593,10 +600,10 @@ pub unsafe extern "C" fn stv_session_new(format: *const c_char) -> *mut StvSessi
         let session = stv_session::Session::new_window(stv_session::Show::new(format), media)
             .map_err(session_error)
             .ok()?;
-        let output = session.output();
+        let previews = preview_sources(&session);
         Some(Box::into_raw(Box::new(StvSession {
             session: std::sync::Mutex::new(session),
-            output: std::sync::Mutex::new(output),
+            previews: std::sync::Mutex::new(previews),
         })))
     }))
     .ok()
@@ -763,8 +770,8 @@ pub unsafe extern "C" fn stv_session_set_banks(
     }))
 }
 
-/// Sets the output format, fill + key and audio channels (2 to 16).
-/// Reopens the output: everything stops. Undoable.
+/// Sets the house format, fill + key and audio channels (2 to 16).
+/// Reopens every output: everything stops. Undoable.
 ///
 /// # Safety
 /// `session` from `stv_session_new`; `format` a valid string.
@@ -779,6 +786,29 @@ pub unsafe extern "C" fn stv_session_set_output_format(
         // SAFETY: forwarded caller contract.
         let format = format_named(unsafe { read_str(format, "format") }?)?;
         s.set_output_format(format, keyed, audio_channels)
+            .map_err(session_error)
+    }))
+}
+
+/// Sets the show's outputs (JSON array of {name, node, channel}), nodes
+/// added by address (JSON array of {name, address}) and the start delay
+/// in frames. Undoable.
+///
+/// # Safety
+/// `session` from `stv_session_new`; both JSON arguments valid strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_set_outputs(
+    session: *const StvSession,
+    outputs_json: *const c_char,
+    nodes_json: *const c_char,
+    start_delay: u32,
+) -> StvStatus {
+    status_of(with_session(session, |s| {
+        // SAFETY: forwarded caller contract.
+        let outputs = parse_json(unsafe { read_str(outputs_json, "outputs") }?, "outputs")?;
+        // SAFETY: forwarded caller contract.
+        let nodes = parse_json(unsafe { read_str(nodes_json, "nodes") }?, "nodes")?;
+        s.set_outputs(outputs, nodes, start_delay)
             .map_err(session_error)
     }))
 }
@@ -903,8 +933,9 @@ pub unsafe extern "C" fn stv_session_go(session: *const StvSession) -> StvStatus
 }
 
 /// Status as JSON (show name, path, dirty, undo/redo labels, standby,
-/// output status, pads that are loaded or playing). Returns NULL with the
-/// error "busy" while the session is loading a clip: keep the last one.
+/// each output's link and status, pads that are loaded or playing, nodes).
+/// Returns NULL with the error "busy" while the session is loading a
+/// clip: keep the last one.
 ///
 /// # Safety
 /// `session` from `stv_session_new`.
@@ -930,7 +961,8 @@ pub unsafe extern "C" fn stv_session_status(session: *const StvSession) -> *mut 
 }
 
 /// Problems that would stop the show (missing files, clips that don't
-/// fit the format) as a JSON array. SLOW.
+/// fit the format, nodes that can't be reached), checked on each output's
+/// node, as a JSON array. SLOW.
 ///
 /// # Safety
 /// `session` from `stv_session_new`.
@@ -999,14 +1031,17 @@ pub unsafe extern "C" fn stv_session_set_log_dir(
     }))
 }
 
-/// Copies the output's newest picture, scaled to width × height BGRA,
-/// into dst. Never waits for the session. False if there's none yet.
+/// Copies output `output`'s newest picture, scaled to width × height
+/// BGRA, into dst. Never waits for the session. False if there's none yet
+/// (a render node's previews arrive a moment after they're first asked
+/// for).
 ///
 /// # Safety
 /// `session` from `stv_session_new`; `dst` null or `len` writable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn stv_session_preview(
     session: *const StvSession,
+    output: u32,
     dst: *mut u8,
     len: usize,
     width: u32,
@@ -1021,9 +1056,13 @@ pub unsafe extern "C" fn stv_session_preview(
     // SAFETY: guaranteed by the caller.
     let dst = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     catch_unwind(AssertUnwindSafe(|| {
-        let output = s.output.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
-        out.preview(dst, width, height)
+        let source = s
+            .previews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(output as usize)
+            .cloned();
+        source.is_some_and(|(link, channel)| link.preview(channel, dst, width, height))
     }))
     .unwrap_or(false)
 }
@@ -1155,7 +1194,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(60));
         let mut buf = vec![0u8; 16 * 9 * 4];
         // SAFETY: valid session and buffer.
-        let shown = unsafe { stv_session_preview(s, buf.as_mut_ptr(), buf.len(), 16, 9) };
+        let shown = unsafe { stv_session_preview(s, 0, buf.as_mut_ptr(), buf.len(), 16, 9) };
         assert!(shown);
         // SAFETY: valid session, freed once.
         unsafe { stv_session_free(s) };

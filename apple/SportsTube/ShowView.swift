@@ -8,6 +8,7 @@ struct ShowView: View {
     @StateObject private var model = ShowModel()
     @State private var editing: PadDoc?
     @State private var showSettings = false
+    @State private var showOutputs = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -29,7 +30,7 @@ struct ShowView: View {
                 }
                 .frame(minWidth: 420)
                 VStack(alignment: .leading, spacing: 8) {
-                    program
+                    OutputMonitors(model: model)
                     RundownView(model: model)
                 }
                 .frame(minWidth: 380)
@@ -37,12 +38,19 @@ struct ShowView: View {
             BottomTabs(model: model)
         }
         .sheet(item: $editing) { pad in
-            PadEditor(pad: pad, isNew: model.show.pad(pad.slot) == nil) { edited in
+            PadEditor(
+                pad: pad,
+                isNew: model.show.pad(pad.slot) == nil,
+                outputs: model.show.outputs.map { $0.name }
+            ) { edited in
                 model.setPad(edited)
             }
         }
         .sheet(isPresented: $showSettings) {
             ShowSettings(model: model)
+        }
+        .sheet(isPresented: $showOutputs) {
+            OutputSettings(model: model)
         }
     }
 
@@ -53,11 +61,20 @@ struct ShowView: View {
         return name + ((model.status?.dirty ?? false) ? " — edited" : "")
     }
 
+    private var outputsCaption: String {
+        let outputs = model.show.outputs
+        let nodes = Set(outputs.map { $0.node })
+        if outputs.count == 1, nodes.first == thisMac {
+            return "window output on this Mac"
+        }
+        return "\(outputs.count) output\(outputs.count == 1 ? "" : "s") on \(nodes.count) node\(nodes.count == 1 ? "" : "s")"
+    }
+
     private var toolbar: some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.title2.bold())
-                Text("\(model.show.videoFormat)\(model.show.keyed ? " · fill + key" : "") · \(model.show.audioChannels) audio channels · window output")
+                Text("\(model.show.videoFormat)\(model.show.keyed ? " · fill + key" : "") · \(model.show.audioChannels) audio channels · \(outputsCaption)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -76,6 +93,7 @@ struct ShowView: View {
             Button("Save") { save(as: false) }
                 .keyboardShortcut("s", modifiers: .command)
             Button("Save As…") { save(as: true) }
+            Button("Outputs…") { showOutputs = true }
             Button("Settings…") { showSettings = true }
         }
     }
@@ -118,39 +136,6 @@ struct ShowView: View {
             Button("Stop All") { model.stopAll(layer: nil, seconds: 0) }
                 .keyboardShortcut(.escape, modifiers: [])
                 .tint(.red)
-        }
-    }
-
-    // MARK: Program side
-
-    private var program: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            PreviewView(copy: { dst, len, w, h in model.preview(dst, len, w, h) })
-                .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                .overlay(alignment: .topLeading) {
-                    Text(model.status?.output.timecode ?? "")
-                        .font(.system(.body, design: .monospaced))
-                        .padding(4)
-                        .background(.black.opacity(0.6))
-                        .foregroundStyle(.white)
-                        .padding(6)
-                }
-            HStack(spacing: 6) {
-                ForEach(0..<2, id: \.self) { ch in
-                    let peak = model.status?.output.peaks[ch] ?? 0
-                    ProgressView(value: min(max(peak, 0), 1))
-                        .tint(peak > 0.9 ? Color.red : Color.green)
-                }
-            }
-            if let o = model.status?.output {
-                let trouble = o.repeated > 0 || o.skipped > 0 || o.decodeErrors > 0
-                Text("Late \(o.skipped) · repeated \(o.repeated) · decode errors \(o.decodeErrors)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(trouble ? Color.orange : Color.secondary)
-                if let e = o.lastError {
-                    Text(e).font(.caption).foregroundStyle(.orange)
-                }
-            }
         }
     }
 }
@@ -196,6 +181,12 @@ private struct PadButton: View {
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                     Spacer()
+                    if let pad = pad, model.show.outputs.count > 1 {
+                        Text(model.show.outputName(of: pad))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                     if let pad = pad, pad.layer == .overlay {
                         Text("OVL").font(.caption2.bold()).foregroundStyle(.secondary)
                     }
@@ -355,17 +346,19 @@ private struct BottomTabs: View {
                 Text("Library").tag(0)
                 Text("Preflight").tag(1)
                 Text("Play Log").tag(2)
+                Text("Nodes").tag(3)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(maxWidth: 360)
+            .frame(maxWidth: 440)
             .onChange(of: tab) { _, _ in load() }
             .onAppear { load() }
             Group {
                 switch tab {
                 case 0: library
                 case 1: preflight
-                default: log
+                case 2: log
+                default: NodesList(model: model)
                 }
             }
             .frame(minHeight: 120, maxHeight: 220)
@@ -376,7 +369,8 @@ private struct BottomTabs: View {
         switch tab {
         case 0: model.loadLibrary()
         case 1: model.runPreflight()
-        default: model.loadLog()
+        case 2: model.loadLog()
+        default: break
         }
     }
 
@@ -420,12 +414,12 @@ private struct BottomTabs: View {
         VStack(alignment: .leading) {
             Button("Check Again") { model.runPreflight() }
             if model.problems.isEmpty {
-                Label("Every pad's clip is there and fits the output format.", systemImage: "checkmark.circle")
+                Label("Every pad's clip is on its node and fits the output format.", systemImage: "checkmark.circle")
                     .foregroundStyle(.green)
             }
             List(model.problems) { p in
                 VStack(alignment: .leading) {
-                    Text(p.slot.map { "Pad \($0 + 1): \(p.title)" } ?? "Show").bold()
+                    Text((p.slot.map { "Pad \($0 + 1): \(p.title)" } ?? "Show") + (p.node.map { " · \($0)" } ?? "")).bold()
                     Text(p.problem).font(.caption).foregroundStyle(.orange)
                 }
             }
@@ -448,6 +442,9 @@ private struct BottomTabs: View {
                     Text(line.started, style: .time).font(.caption.monospacedDigit())
                     Text(line.timecode).font(.caption.monospacedDigit())
                     Text(line.title).bold()
+                    if model.show.outputs.count > 1 {
+                        Text(line.output).font(.caption).foregroundStyle(.secondary)
+                    }
                     Spacer()
                     Text(line.open ? "playing" : String(format: "%.2f s", line.seconds))
                         .font(.caption.monospacedDigit())
@@ -474,7 +471,7 @@ private struct ShowSettings: View {
     var body: some View {
         Form {
             TextField("Show name", text: $name)
-            Picker("Output format", selection: $format) {
+            Picker("House format", selection: $format) {
                 ForEach(formats, id: \.self) { Text($0).tag($0) }
             }
             Toggle("Fill + key", isOn: $keyed)
@@ -482,7 +479,7 @@ private struct ShowSettings: View {
             TextField("Banks (comma separated)", text: $banks)
             Stepper("Pads per bank: \(slots)", value: $slots, in: 1...64)
             Stepper("Columns: \(columns)", value: $columns, in: 1...12)
-            Text("Changing the format, fill + key or channels stops everything.")
+            Text("Every output, on every node, runs in this format. Changing the format, fill + key or channels stops everything.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack {
@@ -521,5 +518,276 @@ private struct ShowSettings: View {
             model.setBanks(names.isEmpty ? ["Bank 1"] : names, slots: slots, columns: columns)
         }
         dismiss()
+    }
+}
+
+// MARK: - Output monitors
+
+/// A preview and health line for each of the show's outputs.
+private struct OutputMonitors: View {
+    @ObservedObject var model: ShowModel
+
+    var body: some View {
+        let outputs = model.show.outputs
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: outputs.count > 1 ? 2 : 1)
+        LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
+            ForEach(Array(outputs.enumerated()), id: \.offset) { i, output in
+                OutputMonitor(
+                    model: model,
+                    index: i,
+                    doc: output,
+                    summary: model.status?.outputs.first { $0.name == output.name }
+                )
+            }
+        }
+    }
+}
+
+private struct OutputMonitor: View {
+    @ObservedObject var model: ShowModel
+    let index: Int
+    let doc: OutputDoc
+    let summary: OutputSummary?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(linkColor)
+                    .frame(width: 8, height: 8)
+                Text(doc.name).font(.callout.bold())
+                Text("\(doc.node) · out \(doc.channel + 1)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                if let ms = summary?.link.clockErrorMs, summary?.link.state == "online" {
+                    Text(String(format: "±%.1f ms", ms))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(ms > 4 ? Color.orange : Color.secondary)
+                        .help("How far this Mac's estimate of the node's clock can be off. Outputs on different nodes start on the same frame while it's under half a frame.")
+                }
+            }
+            PreviewView(copy: { dst, len, w, h in model.preview(output: index, dst, len, w, h) })
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .overlay(alignment: .topLeading) {
+                    Text(summary?.status?.timecode ?? "")
+                        .font(.system(.caption, design: .monospaced))
+                        .padding(3)
+                        .background(.black.opacity(0.6))
+                        .foregroundStyle(.white)
+                        .padding(4)
+                }
+                .overlay {
+                    if let link = summary?.link, !link.isUp {
+                        VStack(spacing: 4) {
+                            Text(link.state == "connecting" ? "Connecting…" : "Node offline")
+                                .font(.headline)
+                            if let e = link.error {
+                                Text(e).font(.caption).multilineTextAlignment(.center)
+                            }
+                        }
+                        .padding(8)
+                        .foregroundStyle(.white)
+                        .background(.black.opacity(0.7))
+                    }
+                }
+            if let o = summary?.status {
+                HStack(spacing: 6) {
+                    ForEach(0..<2, id: \.self) { ch in
+                        let peak = o.peaks[ch]
+                        ProgressView(value: min(max(peak, 0), 1))
+                            .tint(peak > 0.9 ? Color.red : Color.green)
+                    }
+                }
+                let trouble = o.repeated > 0 || o.skipped > 0 || o.decodeErrors > 0
+                Text("Late \(o.skipped) · repeated \(o.repeated) · decode errors \(o.decodeErrors)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(trouble ? Color.orange : Color.secondary)
+                if let e = o.lastError {
+                    Text(e).font(.caption).foregroundStyle(.orange)
+                }
+            }
+            if let e = summary?.error, summary?.link.isUp == true {
+                Text(e).font(.caption).foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private var linkColor: Color {
+        switch summary?.link.state {
+        case "local", "online": return .green
+        case "connecting": return .yellow
+        default: return .red
+        }
+    }
+}
+
+// MARK: - Nodes
+
+private struct NodesList: View {
+    @ObservedObject var model: ShowModel
+
+    var body: some View {
+        let nodes = model.status?.nodes ?? []
+        VStack(alignment: .leading) {
+            Text("Render nodes are Macs running stv-node. They appear here when they're on the network; use Outputs… to put the show's outputs on them.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            List(nodes) { node in
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text(node.name).bold()
+                            if node.added {
+                                Text("added by address").font(.caption2).foregroundStyle(.secondary)
+                            } else if node.discovered {
+                                Text("found on the network").font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                        Text(details(node)).font(.caption).foregroundStyle(.secondary)
+                        if let e = node.link?.error, node.link?.isUp != true {
+                            Text(e).font(.caption).foregroundStyle(.orange)
+                        }
+                    }
+                    Spacer()
+                    Text(state(node))
+                        .font(.caption.bold())
+                        .foregroundStyle(node.link?.isUp == true ? Color.green : (node.link == nil ? Color.secondary : Color.orange))
+                }
+            }
+        }
+    }
+
+    private func details(_ node: NodeSummary) -> String {
+        var parts: [String] = []
+        if let a = node.address { parts.append(a) }
+        if let v = node.version { parts.append("version \(v)") }
+        if let rtt = node.link?.rttMs, node.link?.state == "online" {
+            parts.append(String(format: "round trip %.1f ms", rtt))
+        }
+        parts.append(node.outputs.isEmpty ? "no outputs in this show" : "outputs: " + node.outputs.joined(separator: ", "))
+        return parts.joined(separator: " · ")
+    }
+
+    private func state(_ node: NodeSummary) -> String {
+        guard let link = node.link else { return "not used" }
+        switch link.state {
+        case "local": return "this Mac"
+        case "online": return "online"
+        case "connecting": return "connecting"
+        default: return "offline"
+        }
+    }
+}
+
+// MARK: - Output setup
+
+private struct OutputSettings: View {
+    @ObservedObject var model: ShowModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var outputs: [OutputDoc] = []
+    @State private var nodes: [NodeDoc] = []
+    @State private var startDelay = 6
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Outputs").font(.headline)
+            Text("Each output is one SDI output (or window, without a card) on a node. Pads play on the output they name.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            ForEach(Array(outputs.enumerated()), id: \.offset) { i, _ in
+                HStack {
+                    TextField("Name", text: outputBinding(i, \.name))
+                        .frame(width: 140)
+                    Picker("Node", selection: outputBinding(i, \.node)) {
+                        ForEach(nodeNames(including: outputBinding(i, \.node).wrappedValue), id: \.self) {
+                            Text($0).tag($0)
+                        }
+                    }
+                    .frame(width: 200)
+                    Stepper("Output \(outputBinding(i, \.channel).wrappedValue + 1)", value: outputBinding(i, \.channel), in: 0...7)
+                    Button {
+                        outputs.remove(at: i)
+                    } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.borderless)
+                        .disabled(outputs.count <= 1)
+                }
+            }
+            Button("Add Output") {
+                var n = outputs.count + 1
+                while outputs.contains(where: { $0.name == "Output \(n)" }) { n += 1 }
+                let used = Set(outputs.filter { $0.node == thisMac }.map { $0.channel })
+                let channel = (0..<8).first { !used.contains($0) } ?? 0
+                outputs.append(OutputDoc(name: "Output \(n)", node: thisMac, channel: channel))
+            }
+            Divider()
+            Text("Nodes added by address").font(.headline)
+            Text("Nodes on the same network are found by themselves. Add one here if it isn't (another subnet, or Bonjour blocked); the port is 53210 unless the node was started with another.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            ForEach(Array(nodes.enumerated()), id: \.offset) { i, _ in
+                HStack {
+                    TextField("Name", text: nodeBinding(i, \.name)).frame(width: 160)
+                    TextField("Address (host or host:port)", text: nodeBinding(i, \.address))
+                    Button {
+                        nodes.remove(at: i)
+                    } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.borderless)
+                }
+            }
+            Button("Add Node by Address") {
+                nodes.append(NodeDoc(name: "Node \(nodes.count + 1)", address: ""))
+            }
+            Divider()
+            Stepper("Start delay: \(startDelay) frames", value: $startDelay, in: 1...30)
+            Text("Time from firing a pad to its first frame on air. Every node needs to hear about it and pre-roll in that time; 6 frames suits a wired network.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("OK") {
+                    let named = nodes.filter {
+                        !$0.name.trimmingCharacters(in: .whitespaces).isEmpty
+                            && !$0.address.trimmingCharacters(in: .whitespaces).isEmpty
+                    }
+                    model.setOutputs(outputs, nodes: named, startDelay: startDelay)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 620)
+        .onAppear {
+            outputs = model.show.outputs
+            nodes = model.show.nodes
+            startDelay = model.show.startDelay
+        }
+    }
+
+    /// This Mac, nodes added here, and nodes the app knows of.
+    private func nodeNames(including current: String) -> [String] {
+        var names = [thisMac]
+        let more = nodes.map { $0.name } + (model.status?.nodes.map { $0.name } ?? []) + [current]
+        for n in more where !n.isEmpty && !names.contains(n) {
+            names.append(n)
+        }
+        return names
+    }
+
+    private func outputBinding<T>(_ i: Int, _ key: WritableKeyPath<OutputDoc, T>) -> Binding<T> {
+        Binding(
+            get: { outputs.indices.contains(i) ? outputs[i][keyPath: key] : OutputDoc(name: "", node: thisMac, channel: 0)[keyPath: key] },
+            set: { if outputs.indices.contains(i) { outputs[i][keyPath: key] = $0 } }
+        )
+    }
+
+    private func nodeBinding(_ i: Int, _ key: WritableKeyPath<NodeDoc, String>) -> Binding<String> {
+        Binding(
+            get: { nodes.indices.contains(i) ? nodes[i][keyPath: key] : "" },
+            set: { if nodes.indices.contains(i) { nodes[i][keyPath: key] = $0 } }
+        )
     }
 }

@@ -62,6 +62,9 @@ impl PreviewFrames {
 
 /// The running window output. Dropping it stops the clock thread.
 pub struct WindowClock {
+    /// When frame 0 was due: frame `n` is shown at `epoch` plus `n`
+    /// frame periods.
+    pub epoch: Instant,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -82,10 +85,10 @@ impl WindowClock {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
         let rate = format.frame_rate();
+        let start = Instant::now();
         let thread = std::thread::Builder::new()
             .name("stv-window-output".into())
             .spawn(move || {
-                let start = Instant::now();
                 let mut n: Frames = 0;
                 while !stop_thread.load(Ordering::Relaxed) {
                     let due = start + Duration::from_nanos(rate.frame_to_nanos(n) as u64);
@@ -127,7 +130,11 @@ impl WindowClock {
             })
             .ok();
         (
-            WindowClock { stop, thread },
+            WindowClock {
+                epoch: start,
+                stop,
+                thread,
+            },
             PreviewFrames {
                 ready: ready_rx,
                 free: free_tx,

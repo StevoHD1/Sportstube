@@ -1,5 +1,5 @@
-//! Where the session gets clips from: files through `stv-media`, or test
-//! patterns in tests.
+//! Where clips come from: files through `stv-media`, or test patterns in
+//! tests.
 
 use stv_engine::{PixelFormat, VideoFormat};
 use stv_media::{Decoder, MediaError, MediaInfo, TestPattern};
@@ -8,6 +8,16 @@ use stv_media::{Decoder, MediaError, MediaInfo, TestPattern};
 pub trait Media: Send + Sync {
     fn probe(&self, path: &str) -> Result<MediaInfo, MediaError>;
     fn open(&self, path: &str, pixel: PixelFormat) -> Result<Box<dyn Decoder>, MediaError>;
+    /// Whether `path` is there to open.
+    fn exists(&self, path: &str) -> bool {
+        std::path::Path::new(path).is_file()
+    }
+    /// The file's size and modification time, to notice a file replaced
+    /// under the same name (test media: none).
+    fn stamp(&self, path: &str) -> Option<(u64, std::time::SystemTime)> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.len(), meta.modified().ok()?))
+    }
 }
 
 /// Real files (AVFoundation on macOS).
@@ -66,5 +76,13 @@ impl Media for TestMedia {
 
     fn open(&self, path: &str, pixel: PixelFormat) -> Result<Box<dyn Decoder>, MediaError> {
         Ok(Box::new(self.pattern(path, pixel)?))
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        Self::parse(path).is_ok()
+    }
+
+    fn stamp(&self, _path: &str) -> Option<(u64, std::time::SystemTime)> {
+        None
     }
 }

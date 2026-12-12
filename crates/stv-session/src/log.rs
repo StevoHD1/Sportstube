@@ -37,6 +37,11 @@ pub struct LogEntry {
     pub title: String,
     pub file: String,
     pub layer: String,
+    /// The output it played on, and the node that played it.
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub node: String,
     #[serde(default)]
     pub open: bool,
 }

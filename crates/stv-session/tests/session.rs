@@ -6,8 +6,12 @@ use std::time::Duration;
 
 use stv_backend::Program;
 use stv_backend::video::Target;
+use stv_cluster::{Node, NodeClock, NodeConfig, Server};
 use stv_engine::{Frames, PixelFormat, VideoFormat};
-use stv_session::{AtEnd, LayerDoc, PadDoc, RundownItem, Session, SessionError, Show, TestMedia};
+use stv_session::{
+    AtEnd, LayerDoc, NodeDoc, OutputDoc, PadDoc, RundownItem, Session, SessionError, Show,
+    THIS_MAC, TestMedia,
+};
 
 const FORMAT: VideoFormat = VideoFormat::Hd720p50;
 
@@ -105,7 +109,14 @@ fn firing_replaces_the_layer_on_the_start_frame() {
     let at = rig.session.fire(0).unwrap();
     rig.run_to(at);
     assert_eq!(rig.step(), Some((1, 0)));
-    assert_eq!(rig.session.status().output.repeated, 0);
+    assert_eq!(
+        rig.session.status().outputs[0]
+            .status
+            .as_ref()
+            .unwrap()
+            .repeated,
+        0
+    );
 }
 
 #[test]
@@ -151,7 +162,14 @@ fn rundown_go_fires_the_standby_and_loads_the_next() {
     assert_eq!(rig.step(), Some((1, 0)));
     assert_eq!(rig.session.standby(), None);
     assert_eq!(rig.session.go(), Err(SessionError::NothingStandingBy));
-    assert_eq!(rig.session.status().output.repeated, 0);
+    assert_eq!(
+        rig.session.status().outputs[0]
+            .status
+            .as_ref()
+            .unwrap()
+            .repeated,
+        0
+    );
 }
 
 #[test]
@@ -291,7 +309,12 @@ fn preflight_and_library_find_problems() {
         .unwrap();
     assert!(missing.info.is_none());
     assert_eq!(missing.pads, [7]);
-    assert!(matches!(rig.session.fire(7), Err(SessionError::Media(_))));
+    assert_eq!(problems[0].node.as_deref(), Some(THIS_MAC));
+    let refused = rig.session.fire(7).unwrap_err();
+    assert!(
+        refused.to_string().contains("isn't on this node"),
+        "{refused}"
+    );
 }
 
 #[test]
@@ -303,7 +326,9 @@ fn clips_that_dont_fit_are_refused() {
         }),
     )
     .unwrap();
-    assert!(matches!(session.fire(0), Err(SessionError::Unfit { .. })));
+    let refused = session.fire(0).unwrap_err();
+    assert!(matches!(refused, SessionError::Node(_)), "{refused}");
+    assert!(refused.to_string().starts_with("Program: "), "{refused}");
 }
 
 #[test]
@@ -323,4 +348,172 @@ fn shows_save_and_open() {
     let at = rig.session.fire(2).unwrap();
     rig.run_to(at);
     assert_eq!(rig.step(), Some((3, 0)));
+}
+
+/// Renders frames of an output's program by hand.
+struct Screen {
+    program: Program,
+    frame: Frames,
+    video: Vec<u8>,
+    audio: Vec<i32>,
+}
+
+impl Screen {
+    fn new(program: Program) -> Self {
+        let audio = vec![0; program.max_audio_samples() * program.channels()];
+        Self {
+            program,
+            frame: 0,
+            video: vec![0; PixelFormat::Bgra8.frame_bytes(FORMAT.width(), FORMAT.height())],
+            audio,
+        }
+    }
+
+    fn step(&mut self) -> Option<u32> {
+        std::thread::sleep(Duration::from_millis(3));
+        let mut target = Target {
+            data: &mut self.video,
+            row_bytes: PixelFormat::Bgra8.row_bytes(FORMAT.width()),
+            width: FORMAT.width(),
+            height: FORMAT.height(),
+            pixel: PixelFormat::Bgra8,
+        };
+        self.program
+            .render(self.frame, &mut target, &mut self.audio);
+        self.frame += 1;
+        let tag = u32::from_le_bytes(self.video[8..12].try_into().unwrap());
+        (tag != 0).then_some(tag)
+    }
+}
+
+#[test]
+fn pads_play_on_their_own_output() {
+    let mut show = show();
+    show.outputs.push(OutputDoc {
+        name: "Ribbon".into(),
+        node: THIS_MAC.into(),
+        channel: 1,
+    });
+    let mut ribbon_pad = pad(3, 200, 4, LayerDoc::Background);
+    ribbon_pad.output = "Ribbon".into();
+    show.set_pad(ribbon_pad);
+    let mut rig = Rig::new(show);
+    let mut ribbon = Screen::new(rig.session.local_node().take_program(1).unwrap());
+    let at = rig.session.fire(3).unwrap();
+    for _ in 0..at {
+        ribbon.step();
+        rig.step();
+    }
+    assert_eq!(ribbon.step(), Some(4));
+    // The program output has nothing on it.
+    assert_eq!(rig.step(), None);
+    let status = rig.session.status();
+    assert_eq!(status.outputs.len(), 2);
+    assert_eq!(status.outputs[1].name, "Ribbon");
+    let ribbon_state = status.pads.iter().find(|p| p.slot == 3).unwrap();
+    assert_eq!((ribbon_state.output, ribbon_state.state), (1, "playing"));
+    assert_eq!(rig.session.log_entries()[0].output, "Ribbon");
+
+    // Renaming the output keeps the pad on it; removing it moves the pad
+    // to the first output.
+    let mut outputs = rig.session.show().outputs.clone();
+    outputs[1].name = "Fascia".into();
+    rig.session.set_outputs(outputs, Vec::new(), 6).unwrap();
+    assert_eq!(rig.session.show().pad(3).unwrap().output, "Fascia");
+    let first = rig.session.show().outputs[..1].to_vec();
+    rig.session.set_outputs(first, Vec::new(), 6).unwrap();
+    assert_eq!(rig.session.show().pad(3).unwrap().output, "");
+    rig.session.undo().unwrap();
+    assert_eq!(rig.session.show().outputs.len(), 2);
+}
+
+#[test]
+fn a_show_on_a_remote_node() {
+    let node = Node::start(
+        NodeConfig {
+            name: "Rack 1".into(),
+            media_dirs: Vec::new(),
+            clock: NodeClock::Window,
+        },
+        Arc::new(TestMedia { format: FORMAT }),
+    );
+    let server = Server::start(Arc::clone(&node), "127.0.0.1:0").unwrap();
+    let mut show = show();
+    show.outputs = vec![OutputDoc {
+        name: "Board".into(),
+        node: "Rack 1".into(),
+        channel: 0,
+    }];
+    show.nodes = vec![NodeDoc {
+        name: "Rack 1".into(),
+        address: server.addr().to_string(),
+    }];
+    let mut session = Session::new(
+        show,
+        Arc::new(TestMedia { format: FORMAT }),
+        NodeClock::Offline,
+        false,
+    )
+    .unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while session.status().outputs[0].status.is_none() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the node never came online"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let status = session.status();
+    assert_eq!(status.outputs[0].link.state, "online");
+    assert!(status.nodes.iter().any(|n| n.name == "Rack 1" && n.added));
+
+    session.fire(0).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = session.status();
+        if status
+            .pads
+            .iter()
+            .any(|p| p.slot == 0 && p.state == "playing")
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "pad 0 never played");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while session.log_entries().is_empty() {
+        assert!(std::time::Instant::now() < until, "nothing logged");
+        std::thread::sleep(Duration::from_millis(20));
+        session.poll();
+    }
+    assert_eq!(session.log_entries()[0].node, "Rack 1");
+    assert!(session.preflight().is_empty(), "{:?}", session.preflight());
+    session.stop_all(None, 0.0).unwrap();
+
+    // The operator quits and comes back: a new session finds the pad still
+    // loaded on the node.
+    let show = session.show().clone();
+    drop(session);
+    let mut session = Session::new(
+        show,
+        Arc::new(TestMedia { format: FORMAT }),
+        NodeClock::Offline,
+        false,
+    )
+    .unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !session
+        .status()
+        .pads
+        .iter()
+        .any(|p| p.slot == 0 && p.state == "loaded")
+    {
+        assert!(
+            std::time::Instant::now() < until,
+            "pad 0 wasn't found loaded"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(server);
 }

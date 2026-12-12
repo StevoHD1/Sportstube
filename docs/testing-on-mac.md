@@ -76,3 +76,51 @@ No card needed: the program plays in a window. This replaces the 1.3
 
 Please report anything that looks or sounds wrong, especially any bump
 when one pad replaces another, and the counters after a minute of play.
+
+## Render nodes (part 1): two Macs (or one, to start)
+
+Any two Macs on the same wired network; no card needed. Download both CI
+artifacts: **SportsTube-macOS** (the app) and **SportsTube-Node-macOS**
+(the node).
+
+**On one Mac first** (to check the basics):
+
+1. Unzip the node package. In Terminal, in that folder:
+   `./stv-node --name "Test node" --media ~/Movies` (put a couple of
+   ProRes clips in `~/Movies`). It prints that it's listening and
+   advertising. If macOS asks about the local network, allow it.
+2. Open the app. In the **Nodes** tab, **Test node** appears within a few
+   seconds, "found on the network".
+3. **Outputs…** → **Add Output**, set its node to **Test node**, output 1,
+   OK. A second monitor appears, saying it's connecting and then showing
+   black with running timecode, its node dot green.
+4. Make a pad from a clip in `~/Movies`, open it with **Edit…** and set
+   **Output** to the new output. Fire it: it plays on that monitor.
+   Fire a pad on **Program** too: both play.
+5. Quit the app while the node's pad plays, and open it again (and the
+   show): the node kept playing, and the pad shows as playing again.
+6. Stop the node (Ctrl-C): its monitor says "Node offline" within a
+   couple of seconds. Start it again: it comes back by itself.
+
+**With a second Mac as the node** (the real thing):
+
+7. On the node Mac, unzip the package and run
+   `sudo ./install-node.sh --name "Rack 1"`. Copy the clips into
+   `/Users/Shared/SportsTube Media` (same subfolders as next to the
+   show file).
+8. On the operator Mac: **Nodes** shows **Rack 1**. Put an output on it
+   under **Outputs…**, route a pad to it, and run **Preflight**: it lists
+   any clip missing on Rack 1 or different from the operator's copy.
+9. Fire pads on Rack 1. The start should feel the same as on This Mac
+   (6 frames after the click). The monitor's **±… ms** should stay under
+   about 2 ms on a wired network; please report it, and the round trip
+   in the Nodes tab.
+10. Restart the node Mac: the node starts by itself (no login), and the
+    app reconnects to it. `tail -f /Library/Logs/SportsTube/node.log` on
+    the node shows each command.
+11. Put one output on This Mac and one on Rack 1, with a pad on each,
+    and check each starts cleanly. (Firing both at once, frame-locked,
+    comes with a GO that fires several outputs.)
+
+Please report anything odd: a node that isn't found, a monitor that stays
+"connecting", a pad that starts late or not at all, and the clock error.

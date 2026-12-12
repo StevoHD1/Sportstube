@@ -1,6 +1,12 @@
-//! The live session: a show, its output, and what's playing.
+//! The live session: a show, the nodes that play it, and what's playing.
 //!
-//! **Layers and players.** The output has two layers, background and
+//! **Outputs and nodes.** The show names its outputs ("Program",
+//! "Ribbon"), each a channel on a node: [`THIS_MAC`] is a node inside this
+//! process, any other is a Mac running `stv-node`, found on the network or
+//! added by address. The session talks to every node the same way, through
+//! a [`NodeLink`]; it holds the show and decides, and nodes play.
+//!
+//! **Layers and players.** Each output has two layers, background and
 //! overlay, each with two players (A and B). Firing a pad loads its clip
 //! onto the layer's player that isn't on screen and starts it, while the
 //! one that is on screen leaves on exactly the same frame: a
@@ -8,32 +14,38 @@
 //! A clip stays loaded after it stops, so firing it again is instant, and
 //! the rundown's standby pad is loaded ahead.
 //!
-//! **Locks.** The output is shared (`Arc<Mutex<Output>>`) so the app can
-//! show its picture without waiting for the session. Slow work (probing,
-//! reading audio, allocating pre-roll frames) happens without holding the
-//! output's lock.
+//! **Timing.** A pad starts `start_delay` frames after it's fired, on a
+//! frame boundary of its output on the node's clock: long enough for the
+//! command to reach the node and the clip to pre-roll, and the same for
+//! every node, so outputs on different Macs can start together.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use serde::Serialize;
-use stv_backend::{Output, OutputConfig, OutputError, OutputStatus, Program};
-use stv_engine::{
-    Clip, EventKind, FrameRate, Frames, PixelFormat, PlayState, PlayerId, SourceId, TimecodeBase,
-    Timeline, VideoFormat,
+use stv_backend::OutputStatus;
+use stv_backend::Program;
+use stv_cluster::clock::first_frame_after;
+use stv_cluster::discovery::{Browser, Discovered};
+use stv_cluster::protocol::{
+    ChannelConfig, DEFAULT_PORT, End, FileRef, Loaded, NodeEventKind, Probed, Request, Started,
 };
-use stv_media::preroll::OpenSource;
-use stv_media::{ClipAudio, MediaError, MediaInfo};
+use stv_cluster::{
+    LinkError, LinkStatus, LocalLink, Media, Node, NodeClock, NodeConfig, NodeLink, RemoteLink,
+    call,
+};
+use stv_engine::{FrameRate, Frames, TimecodeBase, VideoFormat};
+use stv_media::{MediaError, MediaInfo};
 
 use crate::log::{LogEntry, PlayLog, now};
-use crate::media::Media;
 use crate::show::{
-    LayerDoc, PadDoc, RundownItem, Show, ShowError, resolve_file, seconds_to_frames,
+    AtEnd, LayerDoc, MAX_OUTPUTS, NodeDoc, OutputDoc, PadDoc, RundownItem, Show, ShowError,
+    THIS_MAC, resolve_file, seconds_to_frames,
 };
 use crate::undo::UndoHistory;
 
-/// Players per layer (A/B), and layers.
+/// Players per layer (A/B), and per output.
 const PER_LAYER: u32 = 2;
 const PLAYERS: u32 = PER_LAYER * LayerDoc::ALL.len() as u32;
 /// Frames each player decodes ahead.
@@ -42,13 +54,9 @@ const PREROLL_DEPTH: usize = 8;
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionError {
     Show(ShowError),
-    Output(OutputError),
     Media(MediaError),
-    /// The clip doesn't fit the show's format.
-    Unfit {
-        file: String,
-        problems: Vec<String>,
-    },
+    /// A node refused, or couldn't be reached.
+    Node(String),
     NoPad(u32),
     NothingStandingBy,
 }
@@ -57,14 +65,8 @@ impl std::fmt::Display for SessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Show(e) => write!(f, "{e}"),
-            Self::Output(e) => write!(f, "{e}"),
             Self::Media(e) => write!(f, "{e}"),
-            Self::Unfit { file, problems } => {
-                let name = Path::new(file)
-                    .file_name()
-                    .map_or(file.clone(), |n| n.to_string_lossy().into_owned());
-                write!(f, "{name} {}", problems.join("; "))
-            }
+            Self::Node(e) => write!(f, "{e}"),
             Self::NoPad(slot) => write!(f, "pad {} is empty", slot + 1),
             Self::NothingStandingBy => write!(f, "nothing is standing by"),
         }
@@ -78,11 +80,6 @@ impl From<ShowError> for SessionError {
         Self::Show(e)
     }
 }
-impl From<OutputError> for SessionError {
-    fn from(e: OutputError) -> Self {
-        Self::Output(e)
-    }
-}
 impl From<MediaError> for SessionError {
     fn from(e: MediaError) -> Self {
         Self::Media(e)
@@ -91,37 +88,70 @@ impl From<MediaError> for SessionError {
 
 pub type Result<T> = std::result::Result<T, SessionError>;
 
-/// A probed clip with its audio, kept so it loads quickly next time.
-#[derive(Clone)]
-struct CachedClip {
-    info: MediaInfo,
-    audio: Arc<ClipAudio>,
+/// A node error, naming the output.
+fn node_error(output: &str, e: LinkError) -> SessionError {
+    SessionError::Node(format!("{output}: {e}"))
 }
 
-/// What a player has loaded.
-#[derive(Debug, Clone, Default)]
-struct PlayerUse {
-    /// The pad as it was when loaded (an edited pad is loaded again).
-    pad: Option<PadDoc>,
+/// What the session knows about one of the show's outputs.
+struct OutputRt {
+    doc: OutputDoc,
+    /// What each player has loaded: the pad as it was when loaded (an
+    /// edited pad is loaded again).
+    players: Vec<Option<PadDoc>>,
+    /// The link generation and config the channel was last set up with.
+    configured: Option<(u64, ChannelConfig)>,
+    error: Option<String>,
 }
 
-/// How the output is driven.
-enum OutputKind {
-    /// A window output on its own clock.
-    Window,
-    /// No clock: tests render frames themselves.
-    Offline,
+impl OutputRt {
+    fn new(doc: OutputDoc) -> Self {
+        Self {
+            doc,
+            players: vec![None; PLAYERS as usize],
+            configured: None,
+            error: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PadState {
     pub slot: u32,
+    /// Index of the output it's on.
+    pub output: usize,
     /// "playing", "held", "loaded" (ready to fire) or "idle".
     pub state: &'static str,
     pub position: Frames,
     pub length: Frames,
     /// Seconds left (when playing or held).
     pub remaining: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OutputState {
+    pub name: String,
+    pub node: String,
+    pub channel: u32,
+    pub link: LinkStatus,
+    /// None while the node can't be reached.
+    pub status: Option<OutputStatus>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeState {
+    pub name: String,
+    pub address: Option<String>,
+    /// Found on the network.
+    pub discovered: bool,
+    /// Added by address in the show.
+    pub added: bool,
+    /// Outputs of the show on it.
+    pub outputs: Vec<String>,
+    /// How the link is doing, if the show uses the node.
+    pub link: Option<LinkStatus>,
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -132,9 +162,10 @@ pub struct SessionStatus {
     pub undo: Option<String>,
     pub redo: Option<String>,
     pub standby: Option<usize>,
-    pub output: OutputStatus,
+    pub outputs: Vec<OutputState>,
     /// Pads that are loaded or on screen.
     pub pads: Vec<PadState>,
+    pub nodes: Vec<NodeState>,
     pub log_error: Option<String>,
 }
 
@@ -143,6 +174,8 @@ pub struct Problem {
     pub slot: Option<u32>,
     pub title: String,
     pub file: String,
+    /// The node the problem is on, if it's about one.
+    pub node: Option<String>,
     pub problem: String,
 }
 
@@ -157,75 +190,111 @@ pub struct LibraryEntry {
     pub pads: Vec<u32>,
 }
 
+/// The output a preview comes from, without the session's lock.
+pub type PreviewSource = (Arc<dyn NodeLink>, u32);
+
 pub struct Session {
     show: Show,
     path: Option<PathBuf>,
     dirty: bool,
     media: Arc<dyn Media>,
-    kind: OutputKind,
-    output: Arc<Mutex<Output>>,
-    cache: HashMap<PathBuf, CachedClip>,
-    players: Vec<PlayerUse>,
+    local: Arc<Node>,
+    links: HashMap<String, Arc<dyn NodeLink>>,
+    browser: Option<Browser>,
+    outputs: Vec<OutputRt>,
     standby: Option<usize>,
     history: UndoHistory,
     log: PlayLog,
 }
 
-fn output_config(show: &Show) -> Result<OutputConfig> {
+fn channel_config(show: &Show) -> Result<ChannelConfig> {
     let format = show
         .video_format()
         .ok_or_else(|| ShowError::Invalid(format!("unknown format {}", show.video_format)))?;
-    let mut config = OutputConfig::new(format);
-    config.keyed = show.keyed;
-    config.audio_channels = show.audio_channels;
-    config.players = PLAYERS;
-    config.preroll_depth = PREROLL_DEPTH;
-    Ok(config)
+    Ok(ChannelConfig {
+        format: format.name(),
+        keyed: show.keyed,
+        audio_channels: show.audio_channels,
+        players: PLAYERS,
+        preroll_depth: PREROLL_DEPTH,
+    })
 }
 
-fn lock(output: &Mutex<Output>) -> MutexGuard<'_, Output> {
-    output.lock().unwrap_or_else(|e| e.into_inner())
+/// A short, stable name for a pad as loaded (so a node reports what it
+/// has, and an edited pad doesn't match).
+fn pad_key(pad: &PadDoc) -> String {
+    let json = serde_json::to_string(pad).unwrap_or_default();
+    // FNV-1a.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in json.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{}:{h:016x}", pad.slot)
+}
+
+fn end_of(at_end: AtEnd) -> End {
+    match at_end {
+        AtEnd::Stop => End::Stop,
+        AtEnd::Hold => End::Hold,
+        AtEnd::Loop => End::Loop,
+    }
 }
 
 impl Session {
-    /// A session playing to a window output.
+    /// A session with "This Mac" playing to window outputs, finding other
+    /// nodes on the network.
     pub fn new_window(show: Show, media: Arc<dyn Media>) -> Result<Session> {
-        show.validate()?;
-        let output = Output::open_window(output_config(&show)?)?;
-        Ok(Self::with_output(show, media, output, OutputKind::Window))
+        Self::new(show, media, NodeClock::Window, true)
     }
 
-    /// A session whose output frames the caller renders with the returned
-    /// [`Program`] (tests).
+    /// A session whose outputs on "This Mac" have no clock: the caller
+    /// renders frames with the returned [`Program`] of the first output
+    /// (tests; see [`Session::local_node`] for the others).
     pub fn new_offline(show: Show, media: Arc<dyn Media>) -> Result<(Session, Program)> {
-        show.validate()?;
-        let (output, program) = Output::create(output_config(&show)?, PixelFormat::Bgra8)?;
-        Ok((
-            Self::with_output(show, media, output, OutputKind::Offline),
-            program,
-        ))
+        let session = Self::new(show, media, NodeClock::Offline, false)?;
+        let program = session
+            .local
+            .take_program(session.show.outputs[0].channel)
+            .ok_or_else(|| SessionError::Node("the first output isn't on This Mac".into()))?;
+        Ok((session, program))
     }
 
-    fn with_output(show: Show, media: Arc<dyn Media>, output: Output, kind: OutputKind) -> Self {
-        Session {
+    pub fn new(
+        show: Show,
+        media: Arc<dyn Media>,
+        clock: NodeClock,
+        discover: bool,
+    ) -> Result<Session> {
+        show.validate()?;
+        let local = Node::start(
+            NodeConfig {
+                name: THIS_MAC.into(),
+                media_dirs: Vec::new(),
+                clock,
+            },
+            Arc::clone(&media),
+        );
+        let mut session = Session {
             show,
             path: None,
             dirty: false,
             media,
-            kind,
-            output: Arc::new(Mutex::new(output)),
-            cache: HashMap::new(),
-            players: vec![PlayerUse::default(); PLAYERS as usize],
+            local,
+            links: HashMap::new(),
+            browser: discover.then(Browser::start),
+            outputs: Vec::new(),
             standby: None,
             history: UndoHistory::default(),
-            log: PlayLog::new(PLAYERS as usize),
-        }
+            log: PlayLog::new(MAX_OUTPUTS * PLAYERS as usize),
+        };
+        session.sync_outputs();
+        Ok(session)
     }
 
-    /// The output, for showing its picture without the session's lock.
-    /// Changes when the show's format changes.
-    pub fn output(&self) -> Arc<Mutex<Output>> {
-        Arc::clone(&self.output)
+    /// The node inside this process ("This Mac").
+    pub fn local_node(&self) -> &Arc<Node> {
+        &self.local
     }
 
     pub fn show(&self) -> &Show {
@@ -240,11 +309,12 @@ impl Session {
         self.dirty
     }
 
+    fn format(&self) -> VideoFormat {
+        self.show.video_format().unwrap_or(VideoFormat::Hd1080p5994)
+    }
+
     fn rate(&self) -> FrameRate {
-        self.show
-            .video_format()
-            .unwrap_or(VideoFormat::Hd1080p5994)
-            .frame_rate()
+        self.format().frame_rate()
     }
 
     fn show_dir(&self) -> Option<&Path> {
@@ -255,32 +325,210 @@ impl Session {
         resolve_file(file, self.show_dir())
     }
 
+    /// How a node finds a pad's file: where it is on this Mac, and its
+    /// path relative to the show's folder.
+    fn file_ref(&self, file: &str) -> FileRef {
+        let path = self.file_path(file);
+        let relative = self
+            .show_dir()
+            .and_then(|dir| path.strip_prefix(dir).ok())
+            .map(|r| r.to_string_lossy().into_owned())
+            .or_else(|| Path::new(file).is_relative().then(|| file.to_string()));
+        FileRef {
+            path: path.to_string_lossy().into_owned(),
+            relative,
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Nodes and outputs
+    // -----------------------------------------------------------------
+
+    fn link(&self, node: &str) -> Option<Arc<dyn NodeLink>> {
+        self.links.get(node).cloned()
+    }
+
+    fn output_link(&self, i: usize) -> Result<(Arc<dyn NodeLink>, u32, String)> {
+        let rt = self
+            .outputs
+            .get(i)
+            .ok_or_else(|| SessionError::Node(format!("no output {}", i + 1)))?;
+        let link = self.link(&rt.doc.node).ok_or_else(|| {
+            SessionError::Node(format!("{}: no node {}", rt.doc.name, rt.doc.node))
+        })?;
+        Ok((link, rt.doc.channel, rt.doc.name.clone()))
+    }
+
+    fn discovered(&self) -> Vec<Discovered> {
+        self.browser
+            .as_ref()
+            .map(Browser::found)
+            .unwrap_or_default()
+    }
+
+    /// Where a node is: added by address in the show, or found.
+    fn node_address(&self, name: &str, found: &[Discovered]) -> Option<String> {
+        if let Some(n) = self.show.nodes.iter().find(|n| n.name == name) {
+            let a = n.address.trim();
+            return Some(if a.contains(':') && !a.ends_with(']') {
+                a.to_string()
+            } else {
+                format!("{a}:{DEFAULT_PORT}")
+            });
+        }
+        found
+            .iter()
+            .find(|d| d.name == name)
+            .map(|d| d.address.clone())
+    }
+
+    /// Makes the links and output records match the show's outputs.
+    fn sync_outputs(&mut self) {
+        let mut old: Vec<OutputRt> = std::mem::take(&mut self.outputs);
+        for doc in self.show.outputs.clone() {
+            let same = old
+                .iter()
+                .position(|o| o.doc.node == doc.node && o.doc.channel == doc.channel);
+            let rt = match same {
+                Some(i) => {
+                    let mut rt = old.swap_remove(i);
+                    rt.doc = doc;
+                    rt
+                }
+                None => OutputRt::new(doc),
+            };
+            self.outputs.push(rt);
+        }
+        // Outputs no longer in the show: stop using them. This Mac's are
+        // closed (nobody else uses them); other nodes keep theirs.
+        for rt in old {
+            if rt.doc.node == THIS_MAC {
+                let _ = self.local.handle(Request::Close {
+                    channel: rt.doc.channel,
+                });
+            }
+        }
+        let used: Vec<String> = self.outputs.iter().map(|o| o.doc.node.clone()).collect();
+        self.links.retain(|name, _| used.contains(name));
+        let found = self.discovered();
+        for name in used {
+            if self.links.contains_key(&name) {
+                continue;
+            }
+            let link: Arc<dyn NodeLink> = if name == THIS_MAC {
+                Arc::new(LocalLink::new(Arc::clone(&self.local)))
+            } else {
+                Arc::new(RemoteLink::new(&name, self.node_address(&name, &found)))
+            };
+            self.links.insert(name, link);
+        }
+        self.update_addresses();
+        for i in 0..self.outputs.len() {
+            let _ = self.configure(i);
+        }
+    }
+
+    fn update_addresses(&self) {
+        let found = self.discovered();
+        for (name, link) in &self.links {
+            if name != THIS_MAC {
+                link.set_address(self.node_address(name, &found));
+            }
+        }
+    }
+
+    /// Sets up output `i` on its node if it isn't (new output, new
+    /// format, or the node came back).
+    fn configure(&mut self, i: usize) -> Result<()> {
+        let (link, channel, name) = self.output_link(i)?;
+        let generation = link.generation();
+        if generation == 0 {
+            let why = link
+                .link_status()
+                .error
+                .unwrap_or_else(|| "connecting".into());
+            self.outputs[i].error = Some(why.clone());
+            return Err(SessionError::Node(format!("{name}: {why}")));
+        }
+        let config = channel_config(&self.show)?;
+        let rt = &self.outputs[i];
+        if rt.configured.as_ref() == Some(&(generation, config.clone())) {
+            return Ok(());
+        }
+        let result: std::result::Result<bool, LinkError> = call(
+            link.as_ref(),
+            &Request::Configure {
+                channel,
+                config: config.clone(),
+            },
+        );
+        let rt = &mut self.outputs[i];
+        let reopened = match result {
+            Ok(r) => r,
+            Err(e) => {
+                rt.error = Some(e.to_string());
+                return Err(node_error(&name, e));
+            }
+        };
+        rt.error = None;
+        rt.configured = Some((generation, config));
+        if !reopened {
+            // The output was running already (the node came back, or we
+            // did): find out what it has loaded. A remote node's status
+            // was read just before the link reported in.
+            let status = link.channel_status(channel);
+            let pads = &self.show.pads;
+            rt.players = (0..PLAYERS as usize)
+                .map(|p| {
+                    let key = status.as_ref()?.players.get(p)?.key.clone()?;
+                    pads.iter().find(|pad| pad_key(pad) == key).cloned()
+                })
+                .collect();
+        } else {
+            // A new or reopened output is empty.
+            rt.players = vec![None; PLAYERS as usize];
+        }
+        Ok(())
+    }
+
+    /// Where previews of output `i` come from, for showing them without
+    /// the session's lock.
+    pub fn preview_source(&self, i: usize) -> Option<PreviewSource> {
+        let rt = self.outputs.get(i)?;
+        Some((self.link(&rt.doc.node)?, rt.doc.channel))
+    }
+
     // -----------------------------------------------------------------
     // Shows
     // -----------------------------------------------------------------
 
-    /// Replaces the show (open or new): stops everything, reopens the
-    /// output if the format differs, forgets undo history.
+    /// Stops and unloads everything on every output.
+    fn clear_outputs(&mut self) {
+        self.close_log_entries();
+        for i in 0..self.outputs.len() {
+            let Ok((link, channel, _)) = self.output_link(i) else {
+                continue;
+            };
+            for p in 0..PLAYERS {
+                let _ = link.request(&Request::Stop { channel, player: p });
+                if self.outputs[i].players[p as usize].take().is_some() {
+                    let _ = link.request(&Request::Unload { channel, player: p });
+                }
+            }
+        }
+    }
+
+    /// Replaces the show (open or new): stops everything, sets up its
+    /// outputs, forgets undo history.
     fn replace_show(&mut self, show: Show, path: Option<PathBuf>) -> Result<()> {
         show.validate()?;
-        let reopen = output_config(&show)? != output_config(&self.show)?;
-        lock(&self.output).stop_all_now();
-        self.close_log_entries();
+        self.clear_outputs();
         self.show = show;
         self.path = path;
         self.dirty = false;
         self.history = UndoHistory::default();
         self.standby = None;
-        if reopen {
-            self.reopen_output()?;
-        } else {
-            for (p, used) in self.players.iter().enumerate() {
-                if used.pad.is_some() {
-                    let _ = lock(&self.output).unload(PlayerId(p as u32));
-                }
-            }
-            self.players = vec![PlayerUse::default(); PLAYERS as usize];
-        }
+        self.sync_outputs();
         Ok(())
     }
 
@@ -308,24 +556,6 @@ impl Session {
         Ok(())
     }
 
-    fn reopen_output(&mut self) -> Result<()> {
-        let config = output_config(&self.show)?;
-        let output = match self.kind {
-            OutputKind::Window => Output::open_window(config)?,
-            OutputKind::Offline => {
-                return Err(SessionError::Output(OutputError::Busy));
-            }
-        };
-        // The old output (and its thread) goes when the last user of it
-        // lets go.
-        self.output = Arc::new(Mutex::new(output));
-        self.players = vec![PlayerUse::default(); PLAYERS as usize];
-        // Clips are decoded in the output's pixel format and checked
-        // against its format: probe again.
-        self.cache.clear();
-        Ok(())
-    }
-
     // -----------------------------------------------------------------
     // Edits (each one undoable)
     // -----------------------------------------------------------------
@@ -340,22 +570,25 @@ impl Session {
         }
         show.validate()?;
         let before = std::mem::replace(&mut self.show, show);
-        self.after_change(&before)?;
+        self.after_change(&before);
         self.history.record(label, before);
         self.dirty = true;
         Ok(())
     }
 
     /// Follows up a change of the show from `before`.
-    fn after_change(&mut self, before: &Show) -> Result<()> {
-        if output_config(before)? != output_config(&self.show)? {
+    fn after_change(&mut self, before: &Show) {
+        let format_changed = channel_config(before).ok() != channel_config(&self.show).ok();
+        if format_changed {
             self.close_log_entries();
-            self.reopen_output()?;
+        }
+        if format_changed || before.outputs != self.show.outputs || before.nodes != self.show.nodes
+        {
+            self.sync_outputs();
         }
         if self.standby.is_some_and(|i| i >= self.show.rundown.len()) {
             self.standby = None;
         }
-        Ok(())
     }
 
     pub fn set_pad(&mut self, pad: PadDoc) -> Result<()> {
@@ -391,8 +624,8 @@ impl Session {
         })
     }
 
-    /// The output format, fill + key, and audio channels. Reopens the
-    /// output (everything stops).
+    /// The house format, fill + key, and audio channels. Every output is
+    /// reopened (everything stops).
     pub fn set_output_format(
         &mut self,
         format: VideoFormat,
@@ -403,6 +636,41 @@ impl Session {
             s.video_format = format.name();
             s.keyed = keyed;
             s.audio_channels = channels;
+        })
+    }
+
+    /// The outputs, nodes added by address, and the start delay. Pads on
+    /// an output that's renamed follow it; pads on one that's removed
+    /// move to the first.
+    pub fn set_outputs(
+        &mut self,
+        outputs: Vec<OutputDoc>,
+        nodes: Vec<NodeDoc>,
+        start_delay: u32,
+    ) -> Result<()> {
+        let renamed: Vec<(String, String)> = self
+            .show
+            .outputs
+            .iter()
+            .filter_map(|old| {
+                let new = outputs
+                    .iter()
+                    .find(|o| o.node == old.node && o.channel == old.channel)?;
+                (new.name != old.name).then(|| (old.name.clone(), new.name.clone()))
+            })
+            .collect();
+        self.edit("Edit Outputs", |s| {
+            for pad in &mut s.pads {
+                if let Some((_, new)) = renamed.iter().find(|(old, _)| *old == pad.output) {
+                    pad.output = new.clone();
+                }
+                if !outputs.iter().any(|o| o.name == pad.output) {
+                    pad.output = String::new();
+                }
+            }
+            s.outputs = outputs;
+            s.nodes = nodes;
+            s.start_delay = start_delay;
         })
     }
 
@@ -434,7 +702,7 @@ impl Session {
             return Ok(None);
         };
         let current = std::mem::replace(&mut self.show, before);
-        self.after_change(&current)?;
+        self.after_change(&current);
         self.dirty = true;
         Ok(Some(label))
     }
@@ -444,99 +712,18 @@ impl Session {
             return Ok(None);
         };
         let current = std::mem::replace(&mut self.show, after);
-        self.after_change(&current)?;
+        self.after_change(&current);
         self.dirty = true;
         Ok(Some(label))
-    }
-
-    // -----------------------------------------------------------------
-    // Media
-    // -----------------------------------------------------------------
-
-    /// A clip's properties and audio, probed once. SLOW the first time.
-    fn clip(&mut self, path: &Path) -> Result<CachedClip> {
-        if let Some(c) = self.cache.get(path) {
-            return Ok(c.clone());
-        }
-        let p = path.to_string_lossy();
-        let info = self.media.probe(&p)?;
-        let audio = if info.audio_channels > 0 {
-            self.media.open(&p, PixelFormat::Bgra8)?.read_audio()?
-        } else {
-            ClipAudio::default()
-        };
-        let clip = CachedClip {
-            info,
-            audio: Arc::new(audio),
-        };
-        self.cache.insert(path.to_path_buf(), clip.clone());
-        Ok(clip)
-    }
-
-    /// Probes a file (cached), without its audio. For the library.
-    fn probe(&mut self, path: &Path) -> std::result::Result<MediaInfo, MediaError> {
-        if let Some(c) = self.cache.get(path) {
-            return Ok(c.info.clone());
-        }
-        self.media.probe(&path.to_string_lossy())
-    }
-
-    /// Loads `pad` onto `player`.
-    fn load_pad(&mut self, player: PlayerId, pad: &PadDoc) -> Result<()> {
-        let path = self.file_path(&pad.file);
-        let clip = self.clip(&path)?;
-        let format = self.show.video_format().unwrap_or(VideoFormat::Hd1080p5994);
-        let problems = clip.info.problems_for(format);
-        if !problems.is_empty() {
-            return Err(SessionError::Unfit {
-                file: pad.file.clone(),
-                problems,
-            });
-        }
-        let timeline = Timeline::builder()
-            .clip(Clip::new(SourceId(0), clip.info.frames))
-            .end_action(pad.at_end.end_action())
-            .build()
-            .map_err(|e| ShowError::Invalid(e.to_string()))?;
-        let spec = lock(&self.output).spec();
-        let media = Arc::clone(&self.media);
-        let file = path.to_string_lossy().into_owned();
-        let pixel = spec.pixel;
-        let open: OpenSource = Box::new(move |_| media.open(&file, pixel));
-        let prepared = spec.prepare(
-            timeline,
-            vec![(SourceId(0), clip.audio)],
-            open,
-            Some(pad.title.clone()),
-        );
-        lock(&self.output).load_prepared(player, prepared)?;
-        self.players[player.0 as usize].pad = Some(pad.clone());
-        Ok(())
     }
 
     // -----------------------------------------------------------------
     // Playing
     // -----------------------------------------------------------------
 
-    fn layer_players(layer: LayerDoc) -> [PlayerId; 2] {
+    fn layer_players(layer: LayerDoc) -> [u32; 2] {
         let first = layer.index() as u32 * PER_LAYER;
-        [PlayerId(first), PlayerId(first + 1)]
-    }
-
-    /// The player that has `pad` loaded as it is now, if any.
-    fn player_with(&self, pad: &PadDoc) -> Option<PlayerId> {
-        Self::layer_players(pad.layer)
-            .into_iter()
-            .find(|p| self.players[p.0 as usize].pad.as_ref() == Some(pad))
-    }
-
-    /// A player on `layer` to load a pad on: one that isn't on screen or
-    /// about to start. `None` if both are busy.
-    fn free_player(&self, layer: LayerDoc) -> Option<PlayerId> {
-        let mut out = lock(&self.output);
-        Self::layer_players(layer)
-            .into_iter()
-            .find(|&p| out.is_free(p))
+        [first, first + 1]
     }
 
     fn pad(&self, slot: u32) -> Result<PadDoc> {
@@ -546,84 +733,170 @@ impl Session {
             .ok_or(SessionError::NoPad(slot))
     }
 
-    /// Fires a pad: starts it a few frames from now, replacing what's on
-    /// its layer on the same frame. Returns the output frame it starts
-    /// on. Can be SLOW if the clip isn't loaded yet.
+    /// The player of output `i` that has `pad` loaded as it is now.
+    fn player_with(&self, i: usize, pad: &PadDoc) -> Option<u32> {
+        Self::layer_players(pad.layer)
+            .into_iter()
+            .find(|&p| self.outputs[i].players[p as usize].as_ref() == Some(pad))
+    }
+
+    /// Loads `pad` on output `i` (if it isn't) and returns its player.
+    /// SLOW if the node hasn't used the file yet.
+    fn load_pad(&mut self, i: usize, pad: &PadDoc) -> Result<u32> {
+        if let Some(p) = self.player_with(i, pad) {
+            return Ok(p);
+        }
+        self.configure(i)?;
+        let (link, channel, name) = self.output_link(i)?;
+        let loaded: Loaded = call(
+            link.as_ref(),
+            &Request::Load {
+                channel,
+                players: Self::layer_players(pad.layer).to_vec(),
+                key: pad_key(pad),
+                label: pad.title.clone(),
+                file: self.file_ref(&pad.file),
+                end: end_of(pad.at_end),
+            },
+        )
+        .map_err(|e| node_error(&name, e))?;
+        self.outputs[i].players[loaded.player as usize] = Some(pad.clone());
+        Ok(loaded.player)
+    }
+
+    /// When output `i` should start something fired now: `start_delay`
+    /// frames ahead, on one of its frame boundaries, on its node's clock.
+    /// None if the output has no clock (it then starts as soon as it can).
+    fn start_time(&self, i: usize) -> Option<i64> {
+        let (link, channel, _) = self.output_link(i).ok()?;
+        let timing = link.channel_status(channel)?.timing?;
+        let now = link.node_now()?;
+        let rate = self.rate();
+        let delay = rate.frame_to_nanos(Frames::from(self.show.start_delay));
+        let wanted = now + i64::try_from(delay).ok()?;
+        Some(first_frame_after(timing, rate, wanted).1)
+    }
+
+    /// Fires a pad: starts it `start_delay` frames from now, replacing
+    /// what's on its layer on the same frame. Returns the output frame it
+    /// starts on. Can be SLOW if the clip isn't loaded yet.
     pub fn fire(&mut self, slot: u32) -> Result<Frames> {
         self.poll();
         let pad = self.pad(slot)?;
-        let player = match self.player_with(&pad) {
-            Some(p) => p,
-            None => {
-                // Both busy (one is fading out): take the first.
-                let p = self
-                    .free_player(pad.layer)
-                    .unwrap_or(Self::layer_players(pad.layer)[0]);
-                self.load_pad(p, &pad)?;
-                p
-            }
-        };
+        let i = self.show.output_of(&pad);
+        let player = self.load_pad(i, &pad)?;
         let [a, b] = Self::layer_players(pad.layer);
         let other = if player == a { b } else { a };
         let fade_in = seconds_to_frames(pad.fade_in, self.rate()) as u32;
-        let mut out = lock(&self.output);
-        let replaced = (!out.is_free(other)).then_some((other, 0));
-        Ok(out.play_replacing(player, fade_in, replaced)?)
+        let at = self.start_time(i);
+        let (link, channel, name) = self.output_link(i)?;
+        let started: Started = call(
+            link.as_ref(),
+            &Request::Play {
+                channel,
+                player,
+                fade_in,
+                at,
+                replace: vec![other],
+            },
+        )
+        .map_err(|e| node_error(&name, e))?;
+        Ok(started.frame)
+    }
+
+    /// Sends `request` for each player of output `i` that has a pad
+    /// matching `which` loaded.
+    fn each_loaded(
+        &self,
+        i: usize,
+        which: impl Fn(u32, &PadDoc) -> bool,
+        request: impl Fn(u32, u32) -> Request,
+    ) -> Result<()> {
+        let (link, channel, name) = self.output_link(i)?;
+        for (p, pad) in self.outputs[i].players.iter().enumerate() {
+            let p = p as u32;
+            if pad.as_ref().is_some_and(|pad| which(p, pad)) {
+                link.request(&request(channel, p))
+                    .map_err(|e| node_error(&name, e))?;
+            }
+        }
+        Ok(())
     }
 
     /// Stops a pad (with its fade-out) if it's on screen.
     pub fn stop(&mut self, slot: u32) -> Result<()> {
         self.poll();
         let pad = self.pad(slot)?;
-        let fade = seconds_to_frames(pad.fade_out, self.rate()) as u32;
-        let mut out = lock(&self.output);
-        for p in Self::layer_players(pad.layer) {
-            let loaded = self.players[p.0 as usize]
-                .pad
-                .as_ref()
-                .is_some_and(|l| l.slot == slot);
-            if loaded && out.state(p) != PlayState::Stopped {
-                out.fade_out(p, fade)?;
-            }
-        }
-        Ok(())
+        let frames = seconds_to_frames(pad.fade_out, self.rate()) as u32;
+        let i = self.show.output_of(&pad);
+        self.each_loaded(
+            i,
+            |_, p| p.slot == slot,
+            |channel, player| Request::FadeOut {
+                channel,
+                player,
+                frames,
+            },
+        )
+    }
+
+    /// The state of player `p` of output `i`, as last reported.
+    fn player_state(&self, i: usize, p: u32) -> Option<String> {
+        let (link, channel, _) = self.output_link(i).ok()?;
+        let status = link.channel_status(channel)?;
+        Some(status.output.players.get(p as usize)?.state.clone())
     }
 
     /// Holds or resumes a pad that's on screen.
     pub fn toggle_hold(&mut self, slot: u32) -> Result<()> {
         self.poll();
-        let mut out = lock(&self.output);
-        for (i, used) in self.players.iter().enumerate() {
-            if used.pad.as_ref().is_some_and(|p| p.slot == slot) {
-                let p = PlayerId(i as u32);
-                match out.state(p) {
-                    PlayState::Playing => out.hold(p)?,
-                    PlayState::Held => {
-                        out.resume(p)?;
-                    }
-                    PlayState::Stopped => {}
-                }
-            }
-        }
-        Ok(())
+        let pad = self.pad(slot)?;
+        let i = self.show.output_of(&pad);
+        let states: Vec<Option<String>> = (0..PLAYERS).map(|p| self.player_state(i, p)).collect();
+        self.each_loaded(
+            i,
+            |p, pad| {
+                pad.slot == slot
+                    && matches!(states[p as usize].as_deref(), Some("playing" | "held"))
+            },
+            |channel, player| match states[player as usize].as_deref() {
+                Some("held") => Request::Resume { channel, player },
+                _ => Request::Hold { channel, player },
+            },
+        )
     }
 
-    /// Stops a layer, or everything, fading over `seconds`.
+    /// Stops a layer, or everything, on every output, fading over
+    /// `seconds`. Every output is tried; the first error is returned.
     pub fn stop_all(&mut self, layer: Option<LayerDoc>, seconds: f64) -> Result<()> {
         self.poll();
-        let fade = seconds_to_frames(seconds, self.rate()) as u32;
-        let mut out = lock(&self.output);
-        for l in LayerDoc::ALL {
-            if layer.is_some_and(|only| only != l) {
-                continue;
-            }
-            for p in Self::layer_players(l) {
-                if out.state(p) != PlayState::Stopped {
-                    out.fade_out(p, fade)?;
+        let frames = seconds_to_frames(seconds, self.rate()) as u32;
+        let players: Vec<u32> = LayerDoc::ALL
+            .into_iter()
+            .filter(|l| layer.is_none_or(|only| only == *l))
+            .flat_map(Self::layer_players)
+            .collect();
+        let mut first_error = None;
+        for i in 0..self.outputs.len() {
+            let (link, channel, name) = match self.output_link(i) {
+                Ok(x) => x,
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                    continue;
+                }
+            };
+            for &player in &players {
+                if let Err(e) = link.request(&Request::FadeOut {
+                    channel,
+                    player,
+                    frames,
+                }) {
+                    first_error.get_or_insert(node_error(&name, e));
+                    break;
                 }
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     // -----------------------------------------------------------------
@@ -646,13 +919,21 @@ impl Session {
             return Ok(());
         };
         let pad = self.pad(item.slot)?;
-        if self.player_with(&pad).is_some() {
+        let i = self.show.output_of(&pad);
+        if self.player_with(i, &pad).is_some() {
             return Ok(());
         }
-        match self.free_player(pad.layer) {
-            Some(player) => self.load_pad(player, &pad),
-            None => Ok(()), // both players busy; it loads on GO
+        // Only onto a free player: never over what's on screen.
+        let (link, channel, _) = self.output_link(i)?;
+        let free = link.channel_status(channel).is_some_and(|s| {
+            Self::layer_players(pad.layer)
+                .iter()
+                .any(|&p| s.players.get(p as usize).is_some_and(|u| u.free))
+        });
+        if free {
+            self.load_pad(i, &pad)?;
         }
+        Ok(())
     }
 
     /// Fires the standby line, moves standby to the next line and loads
@@ -677,60 +958,75 @@ impl Session {
     // Status, log, checks
     // -----------------------------------------------------------------
 
-    /// Reads what the output did (for the play log). Called by the other
-    /// methods; call it regularly too.
+    /// Keeps up with the nodes: their addresses, setting up outputs on
+    /// nodes that (re)appear, and what they played (for the play log).
+    /// Called by the other methods; call it regularly too.
     pub fn poll(&mut self) {
-        let (events, rate) = {
-            let mut out = lock(&self.output);
-            (out.take_events(), self.rate())
-        };
-        let per_frame = rate.frames_to_seconds(1);
-        let tc = TimecodeBase::for_rate(rate);
-        for event in events {
-            match event.kind {
-                EventKind::Started { player, .. } => {
-                    let Some(pad) = self
-                        .players
-                        .get(player.0 as usize)
-                        .and_then(|u| u.pad.clone())
-                    else {
-                        continue;
-                    };
-                    let slots = self.show.slots.max(1);
-                    let entry = LogEntry {
-                        started: now(),
-                        start_frame: event.frame,
-                        start_timecode: tc.timecode(event.frame).to_string(),
-                        frames: 0,
-                        seconds: 0.0,
-                        show: self.show.name.clone(),
-                        slot: pad.slot,
-                        bank: pad.slot / slots + 1,
-                        pad: pad.slot % slots + 1,
-                        title: pad.title.clone(),
-                        file: pad.file.clone(),
-                        layer: match pad.layer {
-                            LayerDoc::Background => "background",
-                            LayerDoc::Overlay => "overlay",
-                        }
-                        .into(),
-                        open: true,
-                    };
-                    self.log.start(player.0 as usize, entry, per_frame);
+        self.update_addresses();
+        for i in 0..self.outputs.len() {
+            let _ = self.configure(i);
+        }
+        let per_frame = self.rate().frames_to_seconds(1);
+        let tc = TimecodeBase::for_rate(self.rate());
+        for i in 0..self.outputs.len() {
+            let Ok((link, channel, output)) = self.output_link(i) else {
+                continue;
+            };
+            for event in link.take_events(channel) {
+                let index = i * PLAYERS as usize + event.player as usize;
+                match event.kind {
+                    NodeEventKind::Started => {
+                        let Some(pad) = self.outputs[i]
+                            .players
+                            .get(event.player as usize)
+                            .cloned()
+                            .flatten()
+                        else {
+                            continue;
+                        };
+                        let slots = self.show.slots.max(1);
+                        let entry = LogEntry {
+                            started: now(),
+                            start_frame: event.frame,
+                            start_timecode: tc.timecode(event.frame).to_string(),
+                            frames: 0,
+                            seconds: 0.0,
+                            show: self.show.name.clone(),
+                            slot: pad.slot,
+                            bank: pad.slot / slots + 1,
+                            pad: pad.slot % slots + 1,
+                            title: pad.title.clone(),
+                            file: pad.file.clone(),
+                            layer: match pad.layer {
+                                LayerDoc::Background => "background",
+                                LayerDoc::Overlay => "overlay",
+                            }
+                            .into(),
+                            output: output.clone(),
+                            node: self.outputs[i].doc.node.clone(),
+                            open: true,
+                        };
+                        self.log.start(index, entry, per_frame);
+                    }
+                    NodeEventKind::Stopped => {
+                        self.log.stop(index, event.frame, per_frame);
+                    }
                 }
-                EventKind::Stopped { player } => {
-                    self.log.stop(player.0 as usize, event.frame, per_frame);
-                }
-                _ => {}
             }
         }
     }
 
     fn close_log_entries(&mut self) {
-        let frame = lock(&self.output).frame();
         let per_frame = self.rate().frames_to_seconds(1);
-        for p in 0..PLAYERS as usize {
-            self.log.stop(p, frame, per_frame);
+        for i in 0..self.outputs.len() {
+            let frame = self
+                .output_link(i)
+                .ok()
+                .and_then(|(link, channel, _)| link.channel_status(channel))
+                .map_or(0, |s| s.output.frame);
+            for p in 0..PLAYERS as usize {
+                self.log.stop(i * PLAYERS as usize + p, frame, per_frame);
+            }
         }
     }
 
@@ -747,42 +1043,115 @@ impl Session {
         self.log.clear();
     }
 
+    /// Nodes the show uses, added, or found on the network.
+    pub fn nodes(&self) -> Vec<NodeState> {
+        let found = self.discovered();
+        let mut names: Vec<String> = vec![THIS_MAC.into()];
+        let more = self
+            .show
+            .outputs
+            .iter()
+            .map(|o| &o.node)
+            .chain(self.show.nodes.iter().map(|n| &n.name))
+            .chain(found.iter().map(|d| &d.name));
+        for name in more {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        names
+            .into_iter()
+            .map(|name| {
+                let link = self.link(&name).map(|l| l.link_status());
+                let discovered = found.iter().find(|d| d.name == name);
+                NodeState {
+                    address: if name == THIS_MAC {
+                        None
+                    } else {
+                        self.node_address(&name, &found)
+                    },
+                    discovered: discovered.is_some(),
+                    added: self.show.nodes.iter().any(|n| n.name == name),
+                    outputs: self
+                        .show
+                        .outputs
+                        .iter()
+                        .filter(|o| o.node == name)
+                        .map(|o| o.name.clone())
+                        .collect(),
+                    version: link
+                        .as_ref()
+                        .and_then(|l| l.version.clone())
+                        .or_else(|| discovered.and_then(|d| d.version.clone())),
+                    link,
+                    name,
+                }
+            })
+            .collect()
+    }
+
     pub fn status(&mut self) -> SessionStatus {
         self.poll();
         let rate = self.rate();
-        let mut out = lock(&self.output);
-        let output = out.status();
+        let mut outputs = Vec::new();
         let mut pads: Vec<PadState> = Vec::new();
-        for (i, used) in self.players.iter().enumerate() {
-            let Some(pad) = &used.pad else { continue };
-            let Some(p) = output.players.get(i) else {
-                continue;
-            };
-            let state = match p.state {
-                "playing" => "playing",
-                "held" => "held",
-                _ => "loaded",
-            };
-            let remaining = if state == "loaded" {
-                0.0
-            } else {
-                rate.frames_to_seconds(p.length.saturating_sub(p.position + 1))
-            };
-            let s = PadState {
-                slot: pad.slot,
-                state,
-                position: p.position,
-                length: p.length,
-                remaining,
-            };
-            // A pad loaded on both players: report the one on screen.
-            match pads.iter_mut().find(|x| x.slot == pad.slot) {
-                Some(x) if x.state == "loaded" => *x = s,
-                Some(_) => {}
-                None => pads.push(s),
+        for (i, rt) in self.outputs.iter().enumerate() {
+            let link = self.link(&rt.doc.node);
+            let status = link
+                .as_ref()
+                .and_then(|l| l.channel_status(rt.doc.channel))
+                .map(|s| s.output);
+            if let Some(out) = &status {
+                for (p, pad) in rt.players.iter().enumerate() {
+                    let (Some(pad), Some(ps)) = (pad, out.players.get(p)) else {
+                        continue;
+                    };
+                    let state = match ps.state.as_str() {
+                        "playing" => "playing",
+                        "held" => "held",
+                        _ => "loaded",
+                    };
+                    let remaining = if state == "loaded" {
+                        0.0
+                    } else {
+                        rate.frames_to_seconds(ps.length.saturating_sub(ps.position + 1))
+                    };
+                    let s = PadState {
+                        slot: pad.slot,
+                        output: i,
+                        state,
+                        position: ps.position,
+                        length: ps.length,
+                        remaining,
+                    };
+                    // A pad loaded on two players: report the one on screen.
+                    match pads.iter_mut().find(|x| x.slot == pad.slot) {
+                        Some(x) if x.state == "loaded" => *x = s,
+                        Some(_) => {}
+                        None => pads.push(s),
+                    }
+                }
             }
+            outputs.push(OutputState {
+                name: rt.doc.name.clone(),
+                node: rt.doc.node.clone(),
+                channel: rt.doc.channel,
+                link: link.map_or_else(
+                    || LinkStatus {
+                        node: rt.doc.node.clone(),
+                        state: "offline",
+                        address: None,
+                        version: None,
+                        rtt_ms: None,
+                        clock_error_ms: None,
+                        error: Some("no link".into()),
+                    },
+                    |l| l.link_status(),
+                ),
+                status,
+                error: rt.error.clone(),
+            });
         }
-        drop(out);
         SessionStatus {
             name: self.show.name.clone(),
             path: self.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -790,31 +1159,81 @@ impl Session {
             undo: self.undo_label().map(str::to_string),
             redo: self.redo_label().map(str::to_string),
             standby: self.standby,
-            output,
+            outputs,
             pads,
+            nodes: self.nodes(),
             log_error: self.log.last_error.clone(),
         }
     }
 
-    /// Everything that would stop the show from playing: missing or
-    /// unreadable files, clips that don't fit the format. SLOW (probes).
+    /// Everything that would stop the show from playing, checked on the
+    /// node of each pad's output: missing or unreadable files, clips that
+    /// don't fit the format, copies that differ from this Mac's, nodes
+    /// that can't be reached. SLOW (probes).
     pub fn preflight(&mut self) -> Vec<Problem> {
-        let format = self.show.video_format().unwrap_or(VideoFormat::Hd1080p5994);
-        let pads = self.show.pads.clone();
+        self.poll();
+        let format = self.format();
         let mut problems = Vec::new();
-        for pad in pads {
-            let path = self.file_path(&pad.file);
-            let found = match self.probe(&path) {
-                Ok(info) => info.problems_for(format),
-                Err(e) => vec![e.to_string()],
-            };
-            for problem in found {
-                problems.push(Problem {
-                    slot: Some(pad.slot),
-                    title: pad.title.clone(),
-                    file: pad.file.clone(),
-                    problem,
+        for i in 0..self.outputs.len() {
+            let pads: Vec<PadDoc> = self
+                .show
+                .pads
+                .iter()
+                .filter(|p| self.show.output_of(p) == i)
+                .cloned()
+                .collect();
+            if pads.is_empty() {
+                continue;
+            }
+            let node = self.outputs[i].doc.node.clone();
+            let output = self.outputs[i].doc.name.clone();
+            let probed: std::result::Result<Vec<Probed>, String> = self
+                .output_link(i)
+                .map_err(|e| e.to_string())
+                .and_then(|(link, _, _)| {
+                    let files = pads.iter().map(|p| self.file_ref(&p.file)).collect();
+                    call(link.as_ref(), &Request::Probe { files }).map_err(|e| e.to_string())
                 });
+            let probed = match probed {
+                Ok(p) => p,
+                Err(e) => {
+                    problems.push(Problem {
+                        slot: None,
+                        title: String::new(),
+                        file: String::new(),
+                        node: Some(node.clone()),
+                        problem: format!("{output} can't be checked: {e}"),
+                    });
+                    continue;
+                }
+            };
+            for (pad, found) in pads.iter().zip(probed) {
+                let mut found_problems = match (&found.info, &found.error) {
+                    (_, Some(e)) => vec![e.clone()],
+                    (Some(info), None) => info.problems_for(format),
+                    (None, None) => vec!["couldn't be read".into()],
+                };
+                if node != THIS_MAC
+                    && let (Some(size), Some((ours, _))) = (
+                        found.size,
+                        self.media
+                            .stamp(&self.file_path(&pad.file).to_string_lossy()),
+                    )
+                    && size != ours
+                {
+                    found_problems.push(format!(
+                        "the copy on {node} isn't the same as this Mac's ({size} bytes, here {ours})"
+                    ));
+                }
+                for problem in found_problems {
+                    problems.push(Problem {
+                        slot: Some(pad.slot),
+                        title: pad.title.clone(),
+                        file: pad.file.clone(),
+                        node: Some(node.clone()),
+                        problem,
+                    });
+                }
             }
         }
         if self.show.pads.is_empty() {
@@ -822,21 +1241,23 @@ impl Session {
                 slot: None,
                 title: String::new(),
                 file: String::new(),
+                node: None,
                 problem: "the show has no pads".into(),
             });
         }
         problems
     }
 
-    /// The show's media files with their properties. SLOW (probes).
+    /// The show's media files on this Mac, with their properties. SLOW
+    /// (probes).
     pub fn library(&mut self) -> Vec<LibraryEntry> {
-        let format = self.show.video_format().unwrap_or(VideoFormat::Hd1080p5994);
+        let format = self.format();
         let files = self.show.files();
         files
             .into_iter()
             .map(|file| {
                 let path = self.file_path(&file);
-                let (info, problems) = match self.probe(&path) {
+                let (info, problems) = match self.media.probe(&path.to_string_lossy()) {
                     Ok(info) => {
                         let problems = info.problems_for(format);
                         (Some(info), problems)
@@ -862,18 +1283,5 @@ impl Session {
                 }
             })
             .collect()
-    }
-}
-
-/// Stops every player at once (no fades): used when the show changes.
-trait StopAllNow {
-    fn stop_all_now(&mut self);
-}
-
-impl StopAllNow for Output {
-    fn stop_all_now(&mut self) {
-        for p in 0..PLAYERS {
-            let _ = self.stop(PlayerId(p));
-        }
     }
 }

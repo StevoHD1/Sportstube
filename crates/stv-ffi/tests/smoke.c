@@ -67,7 +67,13 @@ int main(void) {
     stv_string_free(problems);
     CHECK(stv_session_stop_all(session, -1, 0.5) == STV_STATUS_OK);
     CHECK(stv_session_save(session, NULL) == STV_STATUS_INVALID_ARGUMENT);
-    (void)stv_session_preview(session, preview, sizeof preview, 32, 18);
+    CHECK(stv_session_set_outputs(session,
+        "[{\"name\":\"Program\",\"node\":\"This Mac\",\"channel\":0},"
+        "{\"name\":\"Ribbon\",\"node\":\"This Mac\",\"channel\":1}]",
+        "[]", 6) == STV_STATUS_OK);
+    CHECK(stv_session_set_outputs(session, "[]", "[]", 6) == STV_STATUS_INVALID_ARGUMENT);
+    (void)stv_session_preview(session, 1, preview, sizeof preview, 32, 18);
+    CHECK(!stv_session_preview(session, 9, preview, sizeof preview, 32, 18));
     stv_session_free(session);
     stv_session_free(NULL);
 

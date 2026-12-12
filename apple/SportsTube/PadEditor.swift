@@ -11,6 +11,8 @@ extension PadDoc: Identifiable {
 struct PadEditor: View {
     @State var pad: PadDoc
     let isNew: Bool
+    /// The show's output names.
+    let outputs: [String]
     let save: (PadDoc) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -27,9 +29,14 @@ struct PadEditor: View {
         Swatch(name: "Blue", hex: "#3D74D6"), Swatch(name: "Purple", hex: "#8A55C9"),
     ]
 
-    init(pad: PadDoc, isNew: Bool, save: @escaping (PadDoc) -> Void) {
+    init(pad: PadDoc, isNew: Bool, outputs: [String], save: @escaping (PadDoc) -> Void) {
+        var pad = pad
+        if !outputs.contains(pad.output) {
+            pad.output = outputs.first ?? ""
+        }
         _pad = State(initialValue: pad)
         self.isNew = isNew
+        self.outputs = outputs
         self.save = save
     }
 
@@ -43,6 +50,13 @@ struct PadEditor: View {
                     .help(pad.file)
                 Spacer()
                 Button("Choose Clip…") { chooseClip() }
+            }
+            if outputs.count > 1 {
+                Picker("Output", selection: $pad.output) {
+                    ForEach(outputs, id: \.self) { name in
+                        Text(name).tag(name)
+                    }
+                }
             }
             Picker("Layer", selection: $pad.layer) {
                 ForEach(PadLayer.allCases) { Text($0.label).tag($0) }

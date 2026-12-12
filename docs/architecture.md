@@ -268,19 +268,62 @@ Output (control side)                         output thread
   The app shows the newest one, scaled and keyed over black. It's the
   output when there's no card, and later a preview.
 
+## Render nodes (`stv-cluster`)
+
+See [`nodes.md`](nodes.md) for setting them up.
+
+```
+operator app                                   node (stv-node, or "This Mac")
+  Session ── NodeLink ──── JSON lines / TCP ──▶ Server ─▶ Node
+    │         RemoteLink: commands, status,            │   channels: Output each
+    │         previews (3 connections), clock pings    │   media cache, event logs
+    │         LocalLink: same calls, in process        └── housekeeping thread
+```
+
+- **Protocol** (`protocol.rs`): one JSON request per line, one answer per
+  line (`{"ok": …}` / `{"error": …}`); a preview answer is followed by
+  raw BGRA. Requests: hello, time, configure/close a channel, load (onto
+  one of the given players; a key says what's loaded, so a reconnecting
+  operator finds it), play (at a node time, cutting other players off on
+  the same frame), fade/stop/hold/resume/unload, status (with each
+  channel's events after a sequence number), probe, preview.
+- **Node** (`node.rs`): channels are `Output`s (window clock now,
+  DeckLink later). A housekeeping thread drains output events into
+  per-channel logs every 20 ms, so a node looks after itself with nobody
+  connected. Probed clips and their audio are cached per file version
+  (size and modification time).
+- **Clock** (`clock.rs`): the operator pings each node (every 2 s) and
+  keeps the estimate from the ping with the shortest round trip among the
+  last 16; its error is at most half that round trip. To start
+  something, the session takes the node's last reported frame timing
+  (a frame and the node time it's shown), picks the first frame boundary
+  `start_delay` frames from now on the node's clock, and sends that time.
+  The node turns it into the nearest output frame (`Output::frame_at`).
+  Choosing a boundary leaves half a frame of margin either way.
+- **Links** (`link.rs`): a remote link reconnects by itself; each
+  reconnection bumps its *generation*, and the session then sets up its
+  outputs again (the same config changes nothing on the node) and reads
+  back what each player has loaded.
+- **Discovery** (`discovery.rs`): `mdns-sd` (pure Rust) advertises and
+  browses `_sportstube._tcp`.
+
 ## Session (`stv-session`)
 
-A `Session` is the operator's show and what it's doing to one output.
+A `Session` is the operator's show and what it's doing on its outputs.
 
 - **Show** (`show.rs`): a JSON `*.stvshow` file (`format:
   "sportstube-show"`, `version: 1`) with the house format, keying, audio
   channels, banks of pads, the rundown and the library. Clip paths are
   stored as given and resolved against the show's folder if missing.
   Saved atomically.
-- **Layers and players:** background uses players 0 and 1, overlay 2
-  and 3. Firing a pad loads it onto its layer's free player and starts
-  it `LEAD_FRAMES` ahead; the other player on the layer gets `stop_at`
-  the same frame. Firing the pad that's playing restarts it.
+- **Outputs:** the show names its outputs, each a channel of a node
+  ("This Mac" is a `Node` in the app's process, reached through a
+  `LocalLink`). Pads name the output they play on.
+- **Layers and players:** on each output, background uses players 0 and
+  1, overlay 2 and 3. Firing a pad loads it onto its layer's free player
+  and starts it at the next frame boundary `start_delay` frames ahead on
+  the node's clock; the other player on the layer is cut off on the same
+  frame. Firing the pad that's playing restarts it.
 - **Standby** preloads the next rundown item on its layer's free player;
   **GO** fires it and moves standby on.
 - **Undo/redo** keep snapshots of the show (adapted from Jukebox).
@@ -289,7 +332,9 @@ A `Session` is the operator's show and what it's doing to one output.
 - **Media** is behind a trait so tests use synthetic clips
   (`test:FRAMES:TAG`).
 - The app calls in through FFI; status uses `try_lock` and reports
-  "busy" rather than wait, and the preview reads the output directly.
+  "busy" rather than wait, and previews come straight from each output's
+  link (a remote link fetches them on its own connection, only while
+  they're being shown).
 
 ## C ABI (`stv-ffi`)
 

@@ -31,6 +31,8 @@ struct PadDoc: Codable, Equatable {
     var atEnd: PadAtEnd
     var fadeIn: Double
     var fadeOut: Double
+    /// The output's name ("" = the show's first output).
+    var output: String
 
     init(slot: Int, file: String) {
         self.slot = slot
@@ -41,10 +43,11 @@ struct PadDoc: Codable, Equatable {
         atEnd = .stop
         fadeIn = 0
         fadeOut = 0
+        output = ""
     }
 
     enum CodingKeys: String, CodingKey {
-        case slot, title, file, color, layer, atEnd, fadeIn, fadeOut
+        case slot, title, file, color, layer, atEnd, fadeIn, fadeOut, output
     }
 
     init(from decoder: Decoder) throws {
@@ -57,8 +60,25 @@ struct PadDoc: Codable, Equatable {
         atEnd = try c.decodeIfPresent(PadAtEnd.self, forKey: .atEnd) ?? .stop
         fadeIn = try c.decodeIfPresent(Double.self, forKey: .fadeIn) ?? 0
         fadeOut = try c.decodeIfPresent(Double.self, forKey: .fadeOut) ?? 0
+        output = try c.decodeIfPresent(String.self, forKey: .output) ?? ""
     }
 }
+
+/// A named output: channel `channel` (0-based) of node `node`.
+struct OutputDoc: Codable, Equatable {
+    var name: String
+    var node: String
+    var channel: Int
+}
+
+/// A node reached by address.
+struct NodeDoc: Codable, Equatable {
+    var name: String
+    var address: String
+}
+
+/// The node inside the app.
+let thisMac = "This Mac"
 
 struct RundownItemDoc: Codable, Equatable {
     var slot: Int
@@ -91,14 +111,23 @@ struct ShowDoc: Decodable {
     var pads: [PadDoc]
     var rundown: [RundownItemDoc]
     var library: [String]
+    var outputs: [OutputDoc]
+    var nodes: [NodeDoc]
+    var startDelay: Int
 
     static let empty = ShowDoc(
         name: "", videoFormat: "1080p59.94", keyed: false, audioChannels: 2,
-        banks: ["Bank 1"], slots: 16, columns: 4, pads: [], rundown: [], library: []
+        banks: ["Bank 1"], slots: 16, columns: 4, pads: [], rundown: [], library: [],
+        outputs: [OutputDoc(name: "Program", node: thisMac, channel: 0)], nodes: [], startDelay: 6
     )
 
     func pad(_ slot: Int) -> PadDoc? {
         pads.first { $0.slot == slot }
+    }
+
+    /// The name of the output a pad plays on.
+    func outputName(of pad: PadDoc) -> String {
+        pad.output.isEmpty ? (outputs.first?.name ?? "") : pad.output
     }
 }
 
@@ -132,13 +161,75 @@ struct PadState {
     let remaining: Double
 }
 
+/// How the app's link to a node is doing.
+struct LinkSummary {
+    /// "local", "connecting", "online" or "offline".
+    let state: String
+    let address: String?
+    let version: String?
+    let rttMs: Double?
+    let clockErrorMs: Double?
+    let error: String?
+
+    init(_ s: [String: Any]) {
+        state = s["state"] as? String ?? "offline"
+        address = s["address"] as? String
+        version = s["version"] as? String
+        rttMs = s["rtt_ms"] as? Double
+        clockErrorMs = s["clock_error_ms"] as? Double
+        error = s["error"] as? String
+    }
+
+    var isUp: Bool { state == "local" || state == "online" }
+}
+
+struct OutputSummary {
+    let name: String
+    let node: String
+    let channel: Int
+    let link: LinkSummary
+    let status: OutputStatusSummary?
+    let error: String?
+
+    init(_ s: [String: Any]) {
+        name = s["name"] as? String ?? ""
+        node = s["node"] as? String ?? ""
+        channel = s["channel"] as? Int ?? 0
+        link = LinkSummary(s["link"] as? [String: Any] ?? [:])
+        status = (s["status"] as? [String: Any]).map { OutputStatusSummary($0) }
+        error = s["error"] as? String
+    }
+}
+
+struct NodeSummary: Identifiable {
+    let name: String
+    let address: String?
+    let discovered: Bool
+    let added: Bool
+    let outputs: [String]
+    let link: LinkSummary?
+    let version: String?
+    var id: String { name }
+
+    init(_ s: [String: Any]) {
+        name = s["name"] as? String ?? ""
+        address = s["address"] as? String
+        discovered = s["discovered"] as? Bool ?? false
+        added = s["added"] as? Bool ?? false
+        outputs = s["outputs"] as? [String] ?? []
+        link = (s["link"] as? [String: Any]).map { LinkSummary($0) }
+        version = s["version"] as? String
+    }
+}
+
 struct SessionStatusSummary {
     let dirty: Bool
     let path: String?
     let undo: String?
     let redo: String?
     let standby: Int?
-    let output: OutputStatusSummary
+    let outputs: [OutputSummary]
+    let nodes: [NodeSummary]
     let pads: [Int: PadState]
     let logError: String?
 
@@ -149,7 +240,8 @@ struct SessionStatusSummary {
         undo = s["undo"] as? String
         redo = s["redo"] as? String
         standby = s["standby"] as? Int
-        output = OutputStatusSummary(s["output"] as? [String: Any] ?? [:])
+        outputs = (s["outputs"] as? [[String: Any]] ?? []).map { OutputSummary($0) }
+        nodes = (s["nodes"] as? [[String: Any]] ?? []).map { NodeSummary($0) }
         var pads: [Int: PadState] = [:]
         for p in s["pads"] as? [[String: Any]] ?? [] {
             guard let slot = p["slot"] as? Int else { continue }
@@ -176,6 +268,7 @@ struct PreflightProblem: Identifiable {
     let id = UUID()
     let slot: Int?
     let title: String
+    let node: String?
     let problem: String
 }
 
@@ -183,6 +276,7 @@ struct LogLine: Identifiable {
     let id = UUID()
     let timecode: String
     let title: String
+    let output: String
     let seconds: Double
     let open: Bool
     let started: Date
@@ -287,9 +381,9 @@ final class ShowModel: ObservableObject {
         }
     }
 
-    func preview(_ dst: UnsafeMutablePointer<UInt8>, _ len: Int, _ w: UInt32, _ h: UInt32) -> Bool {
+    func preview(output: Int, _ dst: UnsafeMutablePointer<UInt8>, _ len: Int, _ w: UInt32, _ h: UInt32) -> Bool {
         guard let session = session else { return false }
-        return stv_session_preview(session, dst, len, w, h)
+        return stv_session_preview(session, UInt32(output), dst, len, w, h)
     }
 
     static let decoder: JSONDecoder = {
@@ -361,6 +455,16 @@ final class ShowModel: ObservableObject {
 
     func setOutput(format: String, keyed: Bool, channels: Int) {
         run { s in format.withCString { stv_session_set_output_format(s, $0, keyed, UInt16(channels)) } }
+    }
+
+    func setOutputs(_ outputs: [OutputDoc], nodes: [NodeDoc], startDelay: Int) {
+        let o = ShowModel.json(outputs)
+        let n = ShowModel.json(nodes)
+        run { s in
+            o.withCString { op in
+                n.withCString { np in stv_session_set_outputs(s, op, np, UInt32(startDelay)) }
+            }
+        }
     }
 
     func addFiles(_ urls: [URL]) {
@@ -447,6 +551,7 @@ final class ShowModel: ObservableObject {
                 PreflightProblem(
                     slot: $0["slot"] as? Int,
                     title: $0["title"] as? String ?? "",
+                    node: $0["node"] as? String,
                     problem: $0["problem"] as? String ?? ""
                 )
             }
@@ -460,6 +565,7 @@ final class ShowModel: ObservableObject {
                 LogLine(
                     timecode: $0["start_timecode"] as? String ?? "",
                     title: $0["title"] as? String ?? "",
+                    output: $0["output"] as? String ?? "",
                     seconds: $0["seconds"] as? Double ?? 0,
                     open: $0["open"] as? Bool ?? false,
                     started: Date(timeIntervalSince1970: $0["started"] as? Double ?? 0)
