@@ -82,20 +82,27 @@ let thisMac = "This Mac"
 
 struct RundownItemDoc: Codable, Equatable {
     var slot: Int
+    /// Pads fired together with `slot` on GO (other outputs or layers).
+    var also: [Int]
     var note: String
 
-    init(slot: Int, note: String = "") {
+    init(slot: Int, also: [Int] = [], note: String = "") {
         self.slot = slot
+        self.also = also
         self.note = note
     }
 
+    /// The line's pads: the main one first.
+    var slots: [Int] { [slot] + also }
+
     enum CodingKeys: String, CodingKey {
-        case slot, note
+        case slot, also, note
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         slot = try c.decode(Int.self, forKey: .slot)
+        also = try c.decodeIfPresent([Int].self, forKey: .also) ?? []
         note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
     }
 }
@@ -444,6 +451,16 @@ final class ShowModel: ObservableObject {
         setRundown(items)
     }
 
+    /// Adds a pad to the last rundown line, so GO fires it with the others.
+    func addToLastRundownLine(_ slot: Int) {
+        var items = show.rundown
+        guard var last = items.popLast() else { return addToRundown(slot) }
+        if last.slots.contains(slot) { return }
+        last.also.append(slot)
+        items.append(last)
+        setRundown(items)
+    }
+
     func setName(_ name: String) {
         run { s in name.withCString { stv_session_set_name(s, $0) } }
     }
@@ -492,6 +509,12 @@ final class ShowModel: ObservableObject {
 
     func fire(_ slot: Int) {
         run({ s in stv_session_fire(s, UInt32(slot)) }, reload: false)
+    }
+
+    /// Fires pads together: the same frame on every output.
+    func fireTogether(_ slots: [Int]) {
+        let json = ShowModel.json(slots)
+        run({ s in json.withCString { stv_session_fire_many(s, $0) } }, reload: false)
     }
 
     func stop(_ slot: Int) {

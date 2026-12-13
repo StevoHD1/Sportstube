@@ -91,7 +91,13 @@ pub trait NodeLink: Send + Sync {
     /// return false.
     fn preview(&self, channel: u32, dst: &mut [u8], width: u32, height: u32) -> bool;
     /// The node's clock now, as best this side knows it.
-    fn node_now(&self) -> Option<i64>;
+    fn node_now(&self) -> Option<i64> {
+        self.node_time_at(Instant::now())
+    }
+    /// The node's clock at `t` on this Mac's clock, as best this side
+    /// knows it. One instant here, turned into each node's time, is how
+    /// outputs on different nodes start together.
+    fn node_time_at(&self, t: Instant) -> Option<i64>;
     /// Goes up each time the link (re)connects: what the node has
     /// loaded may have changed, and its outputs need configuring.
     fn generation(&self) -> u64;
@@ -174,8 +180,8 @@ impl NodeLink for LocalLink {
         self.node.preview(channel, dst, width, height)
     }
 
-    fn node_now(&self) -> Option<i64> {
-        Some(self.node.now())
+    fn node_time_at(&self, t: Instant) -> Option<i64> {
+        Some(self.node.time_at(t))
     }
 
     fn generation(&self) -> u64 {
@@ -648,12 +654,17 @@ impl NodeLink for RemoteLink {
         }
     }
 
-    fn node_now(&self) -> Option<i64> {
+    fn node_time_at(&self, t: Instant) -> Option<i64> {
         if !lock(&self.shared.polled).online {
             return None;
         }
         let offset = lock(&self.shared.clock).offset()?;
-        Some(self.shared.local_now() + offset)
+        let local = if t >= self.shared.epoch {
+            i64::try_from((t - self.shared.epoch).as_nanos()).ok()?
+        } else {
+            -i64::try_from((self.shared.epoch - t).as_nanos()).ok()?
+        };
+        Some(local + offset)
     }
 
     fn generation(&self) -> u64 {

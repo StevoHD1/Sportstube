@@ -119,8 +119,15 @@ artifacts: **SportsTube-macOS** (the app) and **SportsTube-Node-macOS**
     app reconnects to it. `tail -f /Library/Logs/SportsTube/node.log` on
     the node shows each command.
 11. Put one output on This Mac and one on Rack 1, with a pad on each,
-    and check each starts cleanly. (Firing both at once, frame-locked,
-    comes with a GO that fires several outputs.)
+    and check each starts cleanly.
+12. Add the first pad to the rundown, then right-click the second and
+    choose **Add to Last Rundown Line**: the row reads "A + B". Standby it
+    and press **GO**: both start together. With a clip that has a visible
+    frame counter on each, film both screens with a phone and compare;
+    without genlock they may differ by up to a frame (the outputs' frames
+    aren't in phase), with genlock they should match exactly. Try a line
+    with two pads on the same layer of one output: it's refused with a
+    message.
 
 Please report anything odd: a node that isn't found, a monitor that stays
 "connecting", a pad that starts late or not at all, and the clock error.

@@ -142,10 +142,12 @@ fn rundown_go_fires_the_standby_and_loads_the_next() {
     show.rundown = vec![
         RundownItem {
             slot: 1,
+            also: Vec::new(),
             note: "Intro".into(),
         },
         RundownItem {
             slot: 0,
+            also: Vec::new(),
             note: String::new(),
         },
     ];
@@ -249,6 +251,7 @@ fn edits_undo_and_redo() {
     let mut show = show();
     show.rundown = vec![RundownItem {
         slot: 2,
+        also: Vec::new(),
         note: String::new(),
     }];
     let mut rig = Rig::new(show);
@@ -270,6 +273,7 @@ fn edits_undo_and_redo() {
     // Invalid edits are refused and change nothing.
     let bad = RundownItem {
         slot: 9,
+        also: Vec::new(),
         note: String::new(),
     };
     assert!(s.set_rundown(vec![bad]).is_err());
@@ -516,4 +520,144 @@ fn a_show_on_a_remote_node() {
         std::thread::sleep(Duration::from_millis(20));
     }
     drop(server);
+}
+
+#[test]
+fn pads_fired_together_start_on_the_same_frame() {
+    let mut show = show();
+    show.outputs.push(OutputDoc {
+        name: "Ribbon".into(),
+        node: THIS_MAC.into(),
+        channel: 1,
+    });
+    let mut ribbon_pad = pad(3, 200, 4, LayerDoc::Background);
+    ribbon_pad.output = "Ribbon".into();
+    show.set_pad(ribbon_pad);
+    // Pad 0 (background) and 2 (overlay) on Program, 3 on Ribbon: one line.
+    show.rundown = vec![RundownItem {
+        slot: 0,
+        also: vec![2, 3],
+        note: String::new(),
+    }];
+    let mut rig = Rig::new(show);
+    let mut ribbon = Screen::new(rig.session.local_node().take_program(1).unwrap());
+    rig.session.set_standby(Some(0)).unwrap();
+    // Standby loaded every pad of the line.
+    assert_eq!(
+        rig.session
+            .status()
+            .pads
+            .iter()
+            .filter(|p| p.state == "loaded")
+            .count(),
+        3
+    );
+    let at = rig.session.go().unwrap();
+    for _ in 0..at {
+        assert_eq!(ribbon.step(), None);
+        assert_eq!(rig.step(), None);
+    }
+    // Both outputs show their clips from the same output frame (the
+    // overlay is on top on Program).
+    assert_eq!(ribbon.step(), Some(4));
+    assert_eq!(rig.step(), Some((3, 0)));
+    let status = rig.session.status();
+    for slot in [0, 2, 3] {
+        assert!(
+            status
+                .pads
+                .iter()
+                .any(|p| p.slot == slot && p.state == "playing"),
+            "pad {slot}"
+        );
+    }
+
+    // Two pads on one layer of one output can't go together.
+    let refused = rig.session.fire_many(&[0, 1]).unwrap_err();
+    assert!(matches!(refused, SessionError::Together(_)), "{refused}");
+    let mut bad = rig.session.show().rundown.clone();
+    bad[0].also = vec![1];
+    assert!(rig.session.set_rundown(bad).is_err());
+    // Clearing a pad takes it out of the lines it's fired with.
+    rig.session.clear_pad(3).unwrap();
+    assert_eq!(rig.session.show().rundown[0].also, [2]);
+}
+
+#[test]
+fn outputs_on_two_nodes_start_together() {
+    let nodes: Vec<Arc<Node>> = ["A", "B"]
+        .iter()
+        .map(|name| {
+            Node::start(
+                NodeConfig {
+                    name: (*name).into(),
+                    media_dirs: Vec::new(),
+                    clock: NodeClock::Window,
+                },
+                Arc::new(TestMedia { format: FORMAT }),
+            )
+        })
+        .collect();
+    let servers: Vec<Server> = nodes
+        .iter()
+        .map(|n| Server::start(Arc::clone(n), "127.0.0.1:0").unwrap())
+        .collect();
+    let mut show = show();
+    show.outputs = vec![
+        OutputDoc {
+            name: "Left".into(),
+            node: "A".into(),
+            channel: 0,
+        },
+        OutputDoc {
+            name: "Right".into(),
+            node: "B".into(),
+            channel: 0,
+        },
+    ];
+    show.nodes = ["A", "B"]
+        .iter()
+        .zip(&servers)
+        .map(|(name, s)| NodeDoc {
+            name: (*name).into(),
+            address: s.addr().to_string(),
+        })
+        .collect();
+    let mut right = pad(1, 200, 2, LayerDoc::Background);
+    right.output = "Right".into();
+    show.set_pad(right);
+    let mut session = Session::new(
+        show,
+        Arc::new(TestMedia { format: FORMAT }),
+        NodeClock::Offline,
+        false,
+    )
+    .unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while session.status().outputs.iter().any(|o| o.status.is_none()) {
+        assert!(
+            std::time::Instant::now() < until,
+            "the nodes never came online"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Let the status polls carry each output's frame timing.
+    std::thread::sleep(Duration::from_millis(300));
+    let frames = session.fire_many(&[0, 1]).unwrap();
+    // When each start is shown, back on this process's clock.
+    let shown: Vec<i128> = nodes
+        .iter()
+        .zip(&frames)
+        .map(|(node, &f)| {
+            let at = node.frame_time(0, f).unwrap();
+            i128::from(at) - i128::from(node.now())
+        })
+        .collect();
+    // The two window outputs aren't genlocked, so their frames are in
+    // different phases: the starts are within a frame (20 ms at 50p).
+    // With genlocked cards they'd be on the same instant.
+    let gap = (shown[0] - shown[1]).abs();
+    assert!(gap <= 21_000_000, "{gap} ns apart");
+    drop(session);
+    drop(servers);
 }

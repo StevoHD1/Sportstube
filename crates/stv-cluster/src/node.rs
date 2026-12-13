@@ -127,10 +127,11 @@ impl Node {
 
     /// The node's clock: nanoseconds since it started.
     pub fn now(&self) -> i64 {
-        self.to_node_time(Instant::now())
+        self.time_at(Instant::now())
     }
 
-    fn to_node_time(&self, t: Instant) -> i64 {
+    /// An instant on the node's clock (nanoseconds since it started).
+    pub fn time_at(&self, t: Instant) -> i64 {
         i64::try_from(t.saturating_duration_since(self.epoch).as_nanos()).unwrap_or(i64::MAX)
     }
 
@@ -416,7 +417,7 @@ impl Node {
         Ok(Started {
             frame: start.frame,
             late: start.late,
-            at: out.frame_time(start.frame).map(|t| self.to_node_time(t)),
+            at: out.frame_time(start.frame).map(|t| self.time_at(t)),
         })
     }
 
@@ -524,7 +525,7 @@ impl Node {
         let frame = out.frame();
         let timing = out.frame_time(frame).map(|t| Timing {
             frame,
-            at: self.to_node_time(t),
+            at: self.time_at(t),
         });
         let keys = lock(&ch.keys).clone();
         let players = keys
@@ -567,7 +568,7 @@ impl Node {
     pub fn frame_time(&self, channel: u32, frame: stv_engine::Frames) -> Option<i64> {
         let ch = self.channel(channel).ok()?;
         let t = lock(&ch.output).frame_time(frame)?;
-        Some(self.to_node_time(t))
+        Some(self.time_at(t))
     }
 }
 

@@ -222,6 +222,8 @@ private struct PadButton: View {
                 Button("Stop") { model.stop(slot) }
                 Button(held ? "Resume" : "Hold") { model.hold(slot) }
                 Button("Add to Rundown") { model.addToRundown(slot) }
+                Button("Add to Last Rundown Line") { model.addToLastRundownLine(slot) }
+                    .disabled(model.show.rundown.isEmpty)
                 Divider()
                 Button("Clear Pad") { model.clearPad(slot) }
             } else {
@@ -289,7 +291,7 @@ private struct RundownView: View {
     }
 
     private func row(_ i: Int, _ item: RundownItemDoc, standby: Bool) -> some View {
-        let title = model.show.pad(item.slot)?.title ?? "?"
+        let title = item.slots.map { model.show.pad($0)?.title ?? "?" }.joined(separator: " + ")
         return HStack {
             Text("\(i + 1)").font(.caption.monospacedDigit()).frame(width: 22)
             VStack(alignment: .leading) {

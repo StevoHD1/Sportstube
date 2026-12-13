@@ -144,8 +144,12 @@ Done:
   `SportsTube-Node-<version>.zip` and smoke-tests the node.
 
 Still to do: genlock status per card (with DeckLink), copying media to
-nodes, failover of an output to a backup node, a password for nodes, a
-GO that fires several outputs at once.
+nodes, failover of an output to a backup node, a password for nodes.
+
+- GO across outputs (done): a rundown line holds several pads (`also`);
+  GO fires them at one instant, mapped onto each node's clock, so they
+  start on the same frame on every output. Pads on the same layer of the
+  same output can't share a line.
 
 ## 1.5 Control
 

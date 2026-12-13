@@ -22,6 +22,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use stv_backend::OutputStatus;
@@ -59,6 +60,8 @@ pub enum SessionError {
     Node(String),
     NoPad(u32),
     NothingStandingBy,
+    /// Pads that can't be fired together.
+    Together(String),
 }
 
 impl std::fmt::Display for SessionError {
@@ -69,6 +72,7 @@ impl std::fmt::Display for SessionError {
             Self::Node(e) => write!(f, "{e}"),
             Self::NoPad(slot) => write!(f, "pad {} is empty", slot + 1),
             Self::NothingStandingBy => write!(f, "nothing is standing by"),
+            Self::Together(e) => write!(f, "{e}"),
         }
     }
 }
@@ -764,44 +768,106 @@ impl Session {
         Ok(loaded.player)
     }
 
-    /// When output `i` should start something fired now: `start_delay`
-    /// frames ahead, on one of its frame boundaries, on its node's clock.
-    /// None if the output has no clock (it then starts as soon as it can).
-    fn start_time(&self, i: usize) -> Option<i64> {
-        let (link, channel, _) = self.output_link(i).ok()?;
-        let timing = link.channel_status(channel)?.timing?;
-        let now = link.node_now()?;
+    /// When each of `outputs` should start something fired now, on its
+    /// node's clock: one instant, `start_delay` frames ahead, on a frame
+    /// boundary of the first output that has a clock. With genlocked
+    /// outputs that instant is a frame boundary on every node, and each
+    /// node starts on the frame shown then. None for an output with no
+    /// clock (it starts as soon as it can).
+    fn start_times(&self, outputs: &[usize]) -> Vec<Option<i64>> {
         let rate = self.rate();
-        let delay = rate.frame_to_nanos(Frames::from(self.show.start_delay));
-        let wanted = now + i64::try_from(delay).ok()?;
-        Some(first_frame_after(timing, rate, wanted).1)
+        let delay = i64::try_from(rate.frame_to_nanos(Frames::from(self.show.start_delay)))
+            .unwrap_or(i64::MAX / 4);
+        let now = Instant::now();
+        let clocked: Vec<Option<(Arc<dyn NodeLink>, i64)>> = outputs
+            .iter()
+            .map(|&i| {
+                let (link, channel, _) = self.output_link(i).ok()?;
+                let timing = link.channel_status(channel)?.timing?;
+                let node_now = link.node_time_at(now)?;
+                Some((
+                    link,
+                    first_frame_after(timing, rate, node_now + delay).1 - node_now,
+                ))
+            })
+            .collect();
+        // The instant: the first clocked output's boundary.
+        let Some(ahead) = clocked.iter().flatten().map(|(_, ahead)| *ahead).next() else {
+            return vec![None; outputs.len()];
+        };
+        let target = now + Duration::from_nanos(u64::try_from(ahead).unwrap_or(0));
+        clocked
+            .into_iter()
+            .map(|c| c.and_then(|(link, _)| link.node_time_at(target)))
+            .collect()
     }
 
     /// Fires a pad: starts it `start_delay` frames from now, replacing
     /// what's on its layer on the same frame. Returns the output frame it
     /// starts on. Can be SLOW if the clip isn't loaded yet.
     pub fn fire(&mut self, slot: u32) -> Result<Frames> {
+        Ok(self.fire_many(&[slot])?[0])
+    }
+
+    /// Fires pads together: each starts at the same instant on its own
+    /// output (frame-locked across nodes when their outputs are
+    /// genlocked), replacing what's on its layer. Pads must be on
+    /// different layers or outputs. Returns each pad's start frame on its
+    /// output. Every pad is tried; the first error is returned. SLOW if a
+    /// clip isn't loaded yet (all are loaded before any starts).
+    pub fn fire_many(&mut self, slots: &[u32]) -> Result<Vec<Frames>> {
         self.poll();
-        let pad = self.pad(slot)?;
-        let i = self.show.output_of(&pad);
-        let player = self.load_pad(i, &pad)?;
-        let [a, b] = Self::layer_players(pad.layer);
-        let other = if player == a { b } else { a };
-        let fade_in = seconds_to_frames(pad.fade_in, self.rate()) as u32;
-        let at = self.start_time(i);
-        let (link, channel, name) = self.output_link(i)?;
-        let started: Started = call(
-            link.as_ref(),
-            &Request::Play {
-                channel,
-                player,
-                fade_in,
-                at,
-                replace: vec![other],
-            },
-        )
-        .map_err(|e| node_error(&name, e))?;
-        Ok(started.frame)
+        let mut unique: Vec<u32> = Vec::new();
+        for &s in slots {
+            if !unique.contains(&s) {
+                unique.push(s);
+            }
+        }
+        let pads: Vec<PadDoc> = unique.iter().map(|&s| self.pad(s)).collect::<Result<_>>()?;
+        self.show
+            .check_together(&unique)
+            .map_err(SessionError::Together)?;
+        let mut plan = Vec::new();
+        for pad in &pads {
+            let i = self.show.output_of(pad);
+            plan.push((i, self.load_pad(i, pad)?));
+        }
+        let mut outputs: Vec<usize> = Vec::new();
+        for &(i, _) in &plan {
+            if !outputs.contains(&i) {
+                outputs.push(i);
+            }
+        }
+        let times = self.start_times(&outputs);
+        let rate = self.rate();
+        let mut frames = Vec::new();
+        let mut first_error = None;
+        for (pad, &(i, player)) in pads.iter().zip(&plan) {
+            let [a, b] = Self::layer_players(pad.layer);
+            let other = if player == a { b } else { a };
+            let at = outputs.iter().position(|&o| o == i).and_then(|k| times[k]);
+            let result = self.output_link(i).and_then(|(link, channel, name)| {
+                call::<Started>(
+                    link.as_ref(),
+                    &Request::Play {
+                        channel,
+                        player,
+                        fade_in: seconds_to_frames(pad.fade_in, rate) as u32,
+                        at,
+                        replace: vec![other],
+                    },
+                )
+                .map_err(|e| node_error(&name, e))
+            });
+            match result {
+                Ok(started) => frames.push(started.frame),
+                Err(e) => {
+                    frames.push(0);
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        first_error.map_or(Ok(frames), Err)
     }
 
     /// Sends `request` for each player of output `i` that has a pad
@@ -918,35 +984,38 @@ impl Session {
         let Some(item) = self.standby.and_then(|i| self.show.rundown.get(i)) else {
             return Ok(());
         };
-        let pad = self.pad(item.slot)?;
-        let i = self.show.output_of(&pad);
-        if self.player_with(i, &pad).is_some() {
-            return Ok(());
-        }
-        // Only onto a free player: never over what's on screen.
-        let (link, channel, _) = self.output_link(i)?;
-        let free = link.channel_status(channel).is_some_and(|s| {
-            Self::layer_players(pad.layer)
-                .iter()
-                .any(|&p| s.players.get(p as usize).is_some_and(|u| u.free))
-        });
-        if free {
-            self.load_pad(i, &pad)?;
+        for slot in item.slots() {
+            let pad = self.pad(slot)?;
+            let i = self.show.output_of(&pad);
+            if self.player_with(i, &pad).is_some() {
+                continue;
+            }
+            // Only onto a free player: never over what's on screen.
+            let (link, channel, _) = self.output_link(i)?;
+            let free = link.channel_status(channel).is_some_and(|s| {
+                Self::layer_players(pad.layer)
+                    .iter()
+                    .any(|&p| s.players.get(p as usize).is_some_and(|u| u.free))
+            });
+            if free {
+                self.load_pad(i, &pad)?;
+            }
         }
         Ok(())
     }
 
-    /// Fires the standby line, moves standby to the next line and loads
-    /// it. Returns the output frame the pad starts on.
+    /// Fires the standby line (all its pads together), moves standby to
+    /// the next line and loads it. Returns the output frame its first pad
+    /// starts on.
     pub fn go(&mut self) -> Result<Frames> {
         let index = self.standby.ok_or(SessionError::NothingStandingBy)?;
-        let slot = self
+        let slots = self
             .show
             .rundown
             .get(index)
             .ok_or(SessionError::NothingStandingBy)?
-            .slot;
-        let at = self.fire(slot)?;
+            .slots();
+        let at = self.fire_many(&slots)?[0];
         let next = index + 1;
         self.standby = (next < self.show.rundown.len()).then_some(next);
         // A failed preload shows up on GO; the fire itself worked.

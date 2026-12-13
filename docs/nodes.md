@@ -22,6 +22,10 @@ added its outputs.
   6 frames by default). Each node starts on the frame shown at that time.
   With every card locked to the same genlock reference, outputs on
   different Macs start on the same frame.
+- **One GO, many outputs.** A rundown line can hold pads on several
+  outputs (right-click a pad, **Add to Last Rundown Line**). GO picks one
+  instant and gives each node that instant on its own clock, so the whole
+  line starts on one frame.
 - **Nodes keep playing if the operator goes away.** A node does what it
   was told; if the app quits or the network drops, what's on air carries
   on, and the app picks up where things are when it reconnects.

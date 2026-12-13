@@ -55,6 +55,9 @@ int main(void) {
     CHECK(session != NULL);
     CHECK(stv_session_set_pad(session, "{\"slot\":0,\"file\":\"/no/clip.mov\"}") == STV_STATUS_OK);
     CHECK(stv_session_fire(session, 0) == STV_STATUS_INVALID_ARGUMENT);
+    CHECK(stv_session_fire_many(session, "[0]") == STV_STATUS_INVALID_ARGUMENT);
+    CHECK(stv_session_fire_many(session, "not json") == STV_STATUS_INVALID_ARGUMENT);
+    CHECK(stv_session_fire_many(NULL, "[0]") == STV_STATUS_NULL_POINTER);
     CHECK(stv_session_set_rundown(session, "[{\"slot\":0}]") == STV_STATUS_OK);
     CHECK(stv_session_set_standby(session, -1) == STV_STATUS_OK);
     CHECK(stv_session_go(session) == STV_STATUS_INVALID_ARGUMENT);

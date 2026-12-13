@@ -214,12 +214,31 @@ impl PadDoc {
     }
 }
 
-/// One line of the rundown: a pad to fire, in order.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One line of the rundown: a pad to fire, in order, and any pads fired
+/// with it on the same frame (on other outputs or layers).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RundownItem {
     pub slot: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<u32>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+}
+
+impl RundownItem {
+    pub fn new(slot: u32) -> Self {
+        Self {
+            slot,
+            ..Self::default()
+        }
+    }
+
+    /// Every pad the line fires.
+    pub fn slots(&self) -> Vec<u32> {
+        let mut all = vec![self.slot];
+        all.extend(&self.also);
+        all
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,8 +421,33 @@ impl Show {
             }
         }
         for item in &self.rundown {
-            if !seen.contains(&item.slot) {
-                return bad(format!("the rundown names empty pad {}", item.slot));
+            let slots = item.slots();
+            for (i, slot) in slots.iter().enumerate() {
+                if !seen.contains(slot) {
+                    return bad(format!("the rundown names empty pad {slot}"));
+                }
+                if slots[..i].contains(slot) {
+                    return bad(format!("a rundown line names pad {slot} twice"));
+                }
+            }
+            self.check_together(&slots).map_err(ShowError::Invalid)?;
+        }
+        Ok(())
+    }
+
+    /// Pads fired together must be on different layers or outputs (two
+    /// on one layer would replace each other).
+    pub fn check_together(&self, slots: &[u32]) -> Result<(), String> {
+        let pads: Vec<&PadDoc> = slots.iter().filter_map(|&s| self.pad(s)).collect();
+        for (i, a) in pads.iter().enumerate() {
+            for b in &pads[..i] {
+                if a.layer == b.layer && self.output_of(a) == self.output_of(b) {
+                    return Err(format!(
+                        "pads {} and {} are on the same layer of the same output",
+                        b.slot + 1,
+                        a.slot + 1
+                    ));
+                }
             }
         }
         Ok(())
@@ -437,6 +481,9 @@ impl Show {
         let before = self.pads.len();
         self.pads.retain(|p| p.slot != slot);
         self.rundown.retain(|r| r.slot != slot);
+        for r in &mut self.rundown {
+            r.also.retain(|&s| s != slot);
+        }
         self.pads.len() != before
     }
 
@@ -478,10 +525,12 @@ mod tests {
         show.rundown = vec![
             RundownItem {
                 slot: 0,
+                also: Vec::new(),
                 note: "Walk-out".into(),
             },
             RundownItem {
                 slot: 3,
+                also: Vec::new(),
                 note: String::new(),
             },
         ];
@@ -559,6 +608,7 @@ mod tests {
         let mut show = sample();
         show.rundown.push(RundownItem {
             slot: 7,
+            also: Vec::new(),
             note: String::new(),
         });
         assert!(show.validate().is_err());

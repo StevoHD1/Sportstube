@@ -872,6 +872,24 @@ pub unsafe extern "C" fn stv_session_fire(session: *const StvSession, slot: u32)
     session_status(session, |s| s.fire(slot).map(|_| ()))
 }
 
+/// Fires pads (a JSON array of slots) together: each starts on the same
+/// instant on its own output, frame-locked across genlocked nodes. Pads
+/// must be on different layers or outputs. SLOW when a clip isn't loaded.
+///
+/// # Safety
+/// `session` from `stv_session_new`; `slots_json` a valid string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stv_session_fire_many(
+    session: *const StvSession,
+    slots_json: *const c_char,
+) -> StvStatus {
+    status_of(with_session(session, |s| {
+        // SAFETY: forwarded caller contract.
+        let slots: Vec<u32> = parse_json(unsafe { read_str(slots_json, "slots") }?, "slots")?;
+        s.fire_many(&slots).map(|_| ()).map_err(session_error)
+    }))
+}
+
 /// Stops a pad (with its fade-out).
 ///
 /// # Safety

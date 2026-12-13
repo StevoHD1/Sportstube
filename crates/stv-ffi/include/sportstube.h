@@ -141,7 +141,7 @@ char *stv_session_show(const StvSession *session);
 /* Edits. `pad_json`: {slot, title, file, color, layer ("background" |
  * "overlay"), at_end ("stop" | "hold" | "loop"), fade_in, fade_out,
  * output (an output's name; "" for the first)}.
- * `items_json`: [{slot, note}]. `banks_json` and `files_json`: arrays of
+ * `items_json`: [{slot, also: [slots fired with it], note}]. `banks_json` and `files_json`: arrays of
  * strings. */
 StvStatus stv_session_set_pad(const StvSession *session, const char *pad_json);
 StvStatus stv_session_clear_pad(const StvSession *session, uint32_t slot);
@@ -160,12 +160,16 @@ StvStatus stv_session_redo(const StvSession *session);
 
 /* Playing. Fire is SLOW when the pad's clip isn't loaded yet. */
 StvStatus stv_session_fire(const StvSession *session, uint32_t slot);
+/* Fires pads (`slots_json`: [slot, …]) together, on the same frame on
+ * every output (frame-locked across genlocked nodes). SLOW. */
+StvStatus stv_session_fire_many(const StvSession *session, const char *slots_json);
 StvStatus stv_session_stop(const StvSession *session, uint32_t slot);
 /* Holds a playing pad, or resumes a held one. */
 StvStatus stv_session_hold(const StvSession *session, uint32_t slot);
 /* `layer`: 0 background, 1 overlay, -1 everything. */
 StvStatus stv_session_stop_all(const StvSession *session, int32_t layer, double seconds);
-/* Rundown: standby line `index` (-1: none) and GO. Both SLOW (loading). */
+/* Rundown: standby line `index` (-1: none) and GO (fires the line's pads
+ * together). Both SLOW (loading). */
 StvStatus stv_session_set_standby(const StvSession *session, int32_t index);
 StvStatus stv_session_go(const StvSession *session);
 

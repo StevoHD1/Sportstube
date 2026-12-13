@@ -300,6 +300,13 @@ operator app                                   node (stv-node, or "This Mac")
   `start_delay` frames from now on the node's clock, and sends that time.
   The node turns it into the nearest output frame (`Output::frame_at`).
   Choosing a boundary leaves half a frame of margin either way.
+- **Firing together** (`Session::fire_many`, `start_times`): pads fired
+  together (a rundown line, or several slots) get one start instant. The
+  session picks the boundary on the first output's clock, turns it into
+  an operator `Instant`, and maps that instant onto each node's clock
+  (`NodeLink::node_time_at`). Each node starts on the frame shown at that
+  instant, so genlocked outputs start on the same frame. Two pads on the
+  same layer of the same output can't go together.
 - **Links** (`link.rs`): a remote link reconnects by itself; each
   reconnection bumps its *generation*, and the session then sets up its
   outputs again (the same config changes nothing on the node) and reads
@@ -324,8 +331,9 @@ A `Session` is the operator's show and what it's doing on its outputs.
   and starts it at the next frame boundary `start_delay` frames ahead on
   the node's clock; the other player on the layer is cut off on the same
   frame. Firing the pad that's playing restarts it.
-- **Standby** preloads the next rundown item on its layer's free player;
-  **GO** fires it and moves standby on.
+- **Standby** preloads every pad of the next rundown line on its layer's
+  free player; **GO** fires the line's pads together (`slot` plus `also`,
+  one start instant across outputs and nodes) and moves standby on.
 - **Undo/redo** keep snapshots of the show (adapted from Jukebox).
 - **Play log** (`log.rs`): `poll` turns output events into JSON-lines
   entries, one file per UTC day, with the start frame and timecode.
